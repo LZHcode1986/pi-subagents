@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Project-scoped agents and settings now follow the active pi session cwd instead of the extension host process cwd.** Hosts such as pi-web can run their backend from the host package directory while opening a pi session for a different project; using `process.cwd()` in that environment made `.pi/agents/`, `.agents/agents/`, `.pi/subagents.json`, the project `agent-tool-description.md`, and `/agents` reads and writes resolve under the host package, leaving the session with no project agents. The extension now rebinds those project resources from `ctx.cwd` on `session_start`, refreshes the Agent tool description and schema after project settings load, and uses the invoking context for RPC dispatch, Agent execution, `/agents`, and settings persistence. Terminal pi behavior is unchanged because its session cwd and process cwd normally match.
+
 ## [0.15.0] - 2026-08-10
 
 ### Added
