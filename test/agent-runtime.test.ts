@@ -151,6 +151,45 @@ describe("formatAgentRuntimeStats", () => {
     expect(formatAgentRuntimeStats(record, undefined, theme)).toBe("1.0k token · 12.3s");
   });
 
+  it("uses record.session context% when activity is absent (ended agent, S01-B-F001)", () => {
+    const record = makeRecord({
+      startedAt: 0,
+      completedAt: 12_300,
+      session: makeSession(45) as unknown as AgentRecord["session"],
+      lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
+    });
+    expect(formatAgentRuntimeStats(record, undefined, theme)).toBe(
+      "12.4k token (<dim>45%</dim>) · 12.3s",
+    );
+  });
+
+  it("prefers activity.session context% over record.session when both exist", () => {
+    const record = makeRecord({
+      startedAt: 0,
+      completedAt: 12_300,
+      session: makeSession(10) as unknown as AgentRecord["session"],
+      lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
+    });
+    const activity = makeActivity({
+      turnCount: 5,
+      maxTurns: 30,
+      session: makeSession(45),
+      lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
+    });
+    expect(formatAgentRuntimeStats(record, activity, theme)).toBe(
+      "↻5≤30 · 12.4k token (<dim>45%</dim>) · 12.3s",
+    );
+  });
+
+  it("omits context% when neither activity.session nor record.session exists", () => {
+    const record = makeRecord({
+      startedAt: 0,
+      completedAt: 12_300,
+      lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
+    });
+    expect(formatAgentRuntimeStats(record, undefined, theme)).toBe("12.4k token · 12.3s");
+  });
+
   it("annotates compaction count from the record", () => {
     const record = makeRecord({ startedAt: 0, completedAt: 12_300, compactionCount: 2 });
     const activity = makeActivity({

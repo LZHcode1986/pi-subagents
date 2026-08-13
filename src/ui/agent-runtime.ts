@@ -45,7 +45,10 @@ export function formatAgentRuntimeModel(record: AgentRecord): string {
  * - turns come from the live `activity` (omitted when no activity exists);
  * - tokens come from `activity.lifetimeUsage`, falling back to the record's;
  *   the part is omitted when the lifetime total is zero;
- * - context% (and compaction annotation) render via `formatSessionTokens`;
+ * - context% comes from `activity.session`, falling back to `record.session`
+ *   (kept on the record after the agent ends and `activity` is gone), so ended
+ *   agents still render their context% annotation; absent from both → none;
+ *   the part (and compaction annotation) render via `formatSessionTokens`;
  * - duration comes from record timestamps and is always present.
  */
 export function formatAgentRuntimeStats(
@@ -59,7 +62,7 @@ export function formatAgentRuntimeStats(
   }
   const tokens = getLifetimeTotal(activity?.lifetimeUsage ?? record.lifetimeUsage);
   if (tokens > 0) {
-    const contextPercent = getSessionContextPercent(activity?.session);
+    const contextPercent = getSessionContextPercent(activity?.session ?? record.session);
     parts.push(formatSessionTokens(tokens, contextPercent, theme, record.compactionCount));
   }
   parts.push(formatDuration(record.startedAt, record.completedAt));
