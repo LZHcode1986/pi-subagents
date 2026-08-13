@@ -13,7 +13,7 @@ import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
-import type { AgentInvocation, AgentRecord, IsolationMode, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentInvocation, AgentRecord, AgentRuntimeInfo, IsolationMode, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage } from "./usage.js";
 import { cleanupWorktree, createWorktree, pruneWorktrees, } from "./worktree.js";
 
@@ -272,6 +272,13 @@ export class AgentManager {
     }
     const detach = () => { detachParentSignal?.(); detachParentSignal = undefined; };
 
+    // Runtime-model resolver passed by the runner through onSessionCreated
+    // (agent-runner.ts resolveRuntimeInfo). Kept in scope for the post-run
+    // backfill: the session's model may only be final at completion.
+    let runtimeResolver:
+      | ((session: AgentSession) => AgentRuntimeInfo | undefined)
+      | undefined;
+
     const promise = runAgent(ctx, type, prompt, {
       pi,
       agentId: id,
@@ -312,8 +319,31 @@ export class AgentManager {
         depth: record.depth ?? 1,
         maxSubagentDepth: record.maxSubagentDepth,
       },
-      onSessionCreated: (session) => {
+      onSessionCreated: (session, resolveRuntime) => {
+        runtimeResolver = resolveRuntime;
         record.session = session;
+        // Capture the ACTUAL resolved runtime model (provider/modelId/
+        // modelName/thinking) — contrast with record.invocation, which keeps
+        // the original request parameters (semantics unchanged). session.model
+        // may be undefined before the first turn selects a model; leave
+        // runtime empty then and backfill once the model becomes available.
+        // The resolver is optional (callers may invoke the callback with just
+        // the session) — no resolver, no write, no crash.
+        const runtimeInfo = resolveRuntime?.(session);
+        if (runtimeInfo) {
+          record.runtime = runtimeInfo;
+        } else if (resolveRuntime) {
+          // pi has no `model_select` event, so the backfill watches session
+          // events and re-resolves (the model is set before the first turn
+          // runs; turn_start carries it). Unsubscribes once resolved.
+          const unsub = session.subscribe(() => {
+            const info = resolveRuntime(session);
+            if (info) {
+              record.runtime = info;
+              unsub();
+            }
+          });
+        }
         // Flush any steers that arrived before the session was ready
         if (record.pendingSteers?.length) {
           for (const msg of record.pendingSteers) {
@@ -341,6 +371,10 @@ export class AgentManager {
         }
         record.result = responseText;
         record.session = session;
+        // Post-run backfill: if no observed event carried the model, the
+        // completed session's model is now final — capture it (acceptance:
+        // "model 就绪（model_select 事件或运行后补采）").
+        record.runtime ??= runtimeResolver?.(session);
         record.completedAt ??= Date.now();
 
         detach();

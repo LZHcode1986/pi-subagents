@@ -135,6 +135,13 @@ export interface AgentRecord {
   isBackground?: boolean;
   /** Resolved spawn params, captured for UI display. Fixed at spawn time. */
   invocation?: AgentInvocation;
+  /**
+   * Actual resolved runtime model info (provider/modelId/modelName/thinking),
+   * captured from the session after creation. `undefined` while unresolved.
+   * Contrast with `invocation`, which keeps the original request parameters
+   * — its semantics are unchanged.
+   */
+  runtime?: AgentRuntimeInfo;
   /** Nesting depth: top-level subagent = 1. */
   depth?: number;
   /** Parent agent ID for ownership-scoped nested controls. */
@@ -147,6 +154,24 @@ export interface AgentRecord {
    * directory as their ancestors' instead of the child session's own id.
    */
   rootSessionId?: string;
+}
+
+/**
+ * Actual resolved runtime model info, captured from the session after
+ * creation. Every field is optional: `undefined` means the value was not
+ * resolved yet (e.g. `session.model` unavailable before the first turn).
+ * Contrast with `AgentInvocation`, which records the original request
+ * parameters — their semantics are unchanged.
+ */
+export interface AgentRuntimeInfo {
+  /** Actual provider id, e.g. "opencode-go". */
+  provider?: string;
+  /** Actual model id, e.g. "deepseek-v4-pro". */
+  modelId?: string;
+  /** Display name of the actual model, when available. */
+  modelName?: string;
+  /** Actual thinking level in effect. */
+  thinking?: ThinkingLevel;
 }
 
 export interface AgentInvocation {

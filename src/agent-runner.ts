@@ -26,7 +26,7 @@ import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
-import type { SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentRuntimeInfo, SubagentType, ThinkingLevel } from "./types.js";
 
 /**
  * Tool names registered by THIS extension. Single source of truth so the
@@ -351,6 +351,35 @@ function resolveDefaultModel(
   return parentModel;
 }
 
+/**
+ * Resolve the ACTUAL runtime model info from a live session for
+ * `AgentRecord.runtime` (contract-state-matrix `AgentRecord-runtime`, HP-002).
+ *
+ * Reads the session's current model — `.provider` / `.id` / `.name` — plus its
+ * thinking level. `session.model` may be undefined before the first turn
+ * selects a model; return undefined then so the caller can leave `runtime`
+ * empty and backfill later instead of crashing.
+ *
+ * API note: the installed pi-coding-agent (0.80.x) exposes `session.model` but
+ * has no `model_select` event and no `modelRuntime` getter — callers that need
+ * delayed capture subscribe to session events and re-resolve (see
+ * AgentManager's onSessionCreated backfill).
+ */
+export function resolveRuntimeInfo(session: AgentSession): AgentRuntimeInfo | undefined {
+  const model = session.model;
+  if (!model) return undefined;
+  const thinking = session.thinkingLevel;
+  return {
+    provider: model.provider,
+    modelId: model.id,
+    modelName: model.name,
+    // The session's ThinkingLevel (pi-agent-core) is one value wider than
+    // AgentRuntimeInfo's (pi-ai) — it adds "off". Keep only representable
+    // in-effect levels; "off" stays undefined.
+    ...(thinking !== "off" && { thinking }),
+  };
+}
+
 /** Info about a tool event in the subagent. */
 export interface ToolActivity {
   type: "start" | "end";
@@ -394,7 +423,17 @@ export interface RunOptions {
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming text deltas from the assistant response. */
   onTextDelta?: (delta: string, fullText: string) => void;
-  onSessionCreated?: (session: AgentSession) => void;
+  /**
+   * Called once the session is created. `resolveRuntime` is the runner's
+   * runtime-model resolver (see `resolveRuntimeInfo`) — the manager uses it to
+   * write `record.runtime` and to re-resolve later (delayed backfill) when
+   * `session.model` was still undefined at creation. The parameter is optional
+   * so existing one-argument callers keep working unchanged.
+   */
+  onSessionCreated?: (
+    session: AgentSession,
+    resolveRuntime?: (session: AgentSession) => AgentRuntimeInfo | undefined,
+  ) => void;
   /** Called at the end of each agentic turn with the cumulative count. */
   onTurnEnd?: (turnCount: number) => void;
   /**
@@ -904,7 +943,7 @@ export async function runAgent(
     });
   }
 
-  options.onSessionCreated?.(session);
+  options.onSessionCreated?.(session, resolveRuntimeInfo);
 
   // Track turns for graceful max_turns enforcement
   let turnCount = 0;
