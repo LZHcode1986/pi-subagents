@@ -313,6 +313,12 @@ describe("AgentRecord.runtime — manager write-back chain (agent-manager.ts onS
 });
 
 describe("real agent-runner seam — onSessionCreated forwards resolveRuntimeInfo (REF-S01-A-SEAM)", () => {
+  let manager: AgentManager | undefined;
+
+  afterEach(() => {
+    manager?.dispose();
+  });
+
   it("E: real runAgent passes the created session AND its resolver to onSessionCreated", async () => {
     // Load the REAL runAgent (the partial module mock above only replaces
     // runAgent with a vi.fn for the manager-wiring tests). This test drives the
@@ -376,5 +382,93 @@ describe("real agent-runner seam — onSessionCreated forwards resolveRuntimeInf
     // fired, prompt ran, result returned with the same session.
     expect(result.session).toBe(session);
     expect(result.aborted).toBe(false);
+  });
+
+  it("F: real chain — manager-mounted callback writes record.runtime via the runner event", async () => {
+    // The seam's Required combination test: the MANAGER's mounted
+    // onSessionCreated callback driven by the REAL runner event — not the
+    // mocked-runAgent wiring of tests A–D, and not the inline callback of
+    // test E. The module-level runAgent mock delegates to the true
+    // implementation, so the manager calls the actual runAgent; only the
+    // session object itself is faked (external input — mocking the session
+    // does not violate the combination boundary). If the runner ever stopped
+    // forwarding the resolver (the CV counterexample
+    // `INVALID_SEAM_TEST_RUNAGENT_MOCK_BYPASSES_RESOLVER_FORWARDING`),
+    // record.runtime would stay undefined here even though the mocked-runAgent
+    // tests would still pass.
+    const realRunner = await vi.importActual<typeof import("../src/agent-runner.js")>(
+      "../src/agent-runner.js",
+    );
+    vi.mocked(runAgent).mockImplementation(realRunner.runAgent);
+
+    const session = createFakeSession(
+      { provider: RESOLVED.provider, id: RESOLVED.modelId, name: RESOLVED.modelName },
+      RESOLVED.thinking,
+    );
+    vi.mocked(createAgentSession).mockResolvedValue({
+      session,
+      extensionsResult: { extensions: [] },
+    } as any);
+    vi.mocked(SettingsManager.create).mockReturnValue({
+      getSessionDir: () => undefined,
+    } as any);
+
+    manager = new AgentManager();
+    const { record } = await manager.spawnAndWait(mockPi, {
+      cwd: "/tmp",
+      getSystemPrompt: () => "parent system prompt",
+      modelRegistry: {},
+    } as any, "general-purpose", "test", {
+      description: "test",
+    });
+
+    // The manager-mounted callback received the resolver through the REAL
+    // runner seam and wrote the actual resolved model into record.runtime.
+    expect(record.runtime).toEqual(RESOLVED);
+    expect(record.status).toBe("completed");
+  });
+
+  it("G: real chain — undefined model stays empty, backfilled via session event once selected", async () => {
+    // Combination coverage for the second acceptance bullet: model undefined
+    // at session creation (runtime empty, no crash) → model becomes available
+    // before the first turn → the manager's event-based backfill observes it
+    // THROUGH the real runner chain and writes record.runtime.
+    const realRunner = await vi.importActual<typeof import("../src/agent-runner.js")>(
+      "../src/agent-runner.js",
+    );
+    vi.mocked(runAgent).mockImplementation(realRunner.runAgent);
+
+    const session = createFakeSession(undefined);
+    // The model is selected when the first turn starts — emit the event from
+    // inside the (faked) prompt so it lands after the manager's backfill
+    // listener is mounted by the real runner's onSessionCreated call.
+    session.prompt = vi.fn(async () => {
+      session.emit({ type: "turn_start" }, {
+        provider: RESOLVED.provider,
+        id: RESOLVED.modelId,
+        name: RESOLVED.modelName,
+      });
+    });
+    vi.mocked(createAgentSession).mockResolvedValue({
+      session,
+      extensionsResult: { extensions: [] },
+    } as any);
+    vi.mocked(SettingsManager.create).mockReturnValue({
+      getSessionDir: () => undefined,
+    } as any);
+
+    manager = new AgentManager();
+    const { record } = await manager.spawnAndWait(mockPi, {
+      cwd: "/tmp",
+      getSystemPrompt: () => "parent system prompt",
+      modelRegistry: {},
+    } as any, "general-purpose", "test", {
+      description: "test",
+    });
+
+    expect(record.runtime).toEqual(RESOLVED);
+    expect(record.status).toBe("completed");
+    // The backfill listener unsubscribed itself once resolved — no leak.
+    expect(session.listenerCount).toBe(0);
   });
 });
