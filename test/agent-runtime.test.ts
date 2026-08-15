@@ -7,6 +7,7 @@
  *   reusing usage.ts (getLifetimeTotal / getSessionContextPercent) and agent-widget.ts
  *   helpers (formatTurns / formatSessionTokens / formatDuration)
  * - buildAgentRuntimeTags(record, activity): background / inherit-context / worktree
+ * - formatAgentRuntimeThinking(record): thinking fallback chain runtime → invocation → "inherit"
  *
  * Expected values are literals (oracle: PRD FR-006, contract-state-matrix §3,
  * AWI-002) — never computed by the implementation under test.
@@ -18,6 +19,7 @@ import {
   buildAgentRuntimeTags,
   formatAgentRuntimeModel,
   formatAgentRuntimeStats,
+  formatAgentRuntimeThinking,
 } from "../src/ui/agent-runtime.js";
 
 const theme: Theme = { fg: (c: string, s: string) => `<${c}>${s}</${c}>`, bold: (s: string) => s };
@@ -98,6 +100,30 @@ describe("formatAgentRuntimeModel", () => {
 
   it("returns 'inherit' when neither runtime nor invocation carries a model", () => {
     expect(formatAgentRuntimeModel(makeRecord())).toBe("inherit");
+  });
+});
+
+describe("formatAgentRuntimeThinking", () => {
+  it("renders runtime.thinking when present (wins over invocation.thinking)", () => {
+    const record = makeRecord({
+      runtime: { thinking: "high" },
+      invocation: { thinking: "low" },
+    });
+    expect(formatAgentRuntimeThinking(record)).toBe("high");
+  });
+
+  it("falls back to invocation.thinking when runtime is absent", () => {
+    const record = makeRecord({ invocation: { thinking: "low" } });
+    expect(formatAgentRuntimeThinking(record)).toBe("low");
+  });
+
+  it("falls back to invocation.thinking when runtime is present but empty", () => {
+    const record = makeRecord({ runtime: {}, invocation: { thinking: "low" } });
+    expect(formatAgentRuntimeThinking(record)).toBe("low");
+  });
+
+  it("returns 'inherit' when neither runtime nor invocation carries thinking", () => {
+    expect(formatAgentRuntimeThinking(makeRecord())).toBe("inherit");
   });
 });
 

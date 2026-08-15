@@ -37,6 +37,22 @@ export function formatAgentRuntimeModel(record: AgentRecord): string {
 }
 
 /**
+ * Format the effective thinking level of an agent record.
+ *
+ * Fallback chain (oracle: PRD FR-006, REF-S03-A-ORACLE):
+ * 1. runtime.thinking present → `runtime.thinking`;
+ * 2. invocation.thinking present → `invocation.thinking`;
+ * 3. otherwise → `"inherit"`.
+ *
+ * Migrated verbatim from the ConversationViewer Header inline fallback chain
+ * (S02-B Seam Exception) so the chain lives in exactly one place
+ * (REF-S03-A-SEAM); consumers call this function instead of inlining.
+ */
+export function formatAgentRuntimeThinking(record: AgentRecord): string {
+  return record.runtime?.thinking ?? record.invocation?.thinking ?? "inherit";
+}
+
+/**
  * Format the runtime stats line: `turns · tokens(context%) · duration`,
  * joined with ` · ` like the agent widget. Reuses the existing helpers:
  * usage.ts `getLifetimeTotal` / `getSessionContextPercent` and agent-widget.ts

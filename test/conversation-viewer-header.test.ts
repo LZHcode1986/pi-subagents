@@ -11,17 +11,16 @@
  *   Esc close) and content rendering unchanged;
  * - usable at 92 columns (HP-001): long fields truncate, no line overflows.
  *
- * The seam (REF-S02-B-SEAM) is exercised for REAL: agent-runtime.ts is spied
- * (vi.mock spy:true) but never stubbed — its real implementations run, so the
- * literal assertions below prove the header values are the actual outputs of
- * formatAgentRuntimeModel / formatAgentRuntimeStats / buildAgentRuntimeTags.
+ * The seam (REF-S02-B-SEAM, REF-S03-A-SEAM) is exercised for REAL:
+ * agent-runtime.ts is spied (vi.mock spy:true) but never stubbed — its real
+ * implementations run, so the literal assertions below prove the header values
+ * are the actual outputs of formatAgentRuntimeModel / formatAgentRuntimeStats
+ * / buildAgentRuntimeTags / formatAgentRuntimeThinking.
  * The stats line keeps its formatting on the seam; only the fallback
  * rendering for unavailable fields ("—", "(—%)") lives in the viewer
- * (REF-S02-B-ACCEPTANCE — the seam helpers added by the previous REPAIR were
- * out of the admitted scope and reverted). The thinking fallback chain
- * (runtime → invocation → inherit) is inlined in the viewer by user decision
- * — a registered Seam Exception (see Evidence Seam Exception Record) for a
- * later stage to move back into agent-runtime.ts.
+ * (REF-S02-B-ACCEPTANCE). The thinking fallback chain (runtime → invocation
+ * → inherit) routes through formatAgentRuntimeThinking (REF-S03-A-SEAM) —
+ * the S02-B inline Seam Exception is resolved.
  */
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
@@ -37,6 +36,7 @@ import {
   buildAgentRuntimeTags,
   formatAgentRuntimeModel,
   formatAgentRuntimeStats,
+  formatAgentRuntimeThinking,
 } from "../src/ui/agent-runtime.js";
 import { ConversationViewer } from "../src/ui/conversation-viewer.js";
 
@@ -187,10 +187,11 @@ describe("ConversationViewer header (S02-B-T01)", () => {
     expect(lines.join("\n")).not.toContain("undefined");
   });
 
-  it("falls back thinking inline (runtime → invocation → inherit); model/stats/tags still route through the seam", () => {
+  it("routes thinking through formatAgentRuntimeThinking (runtime → invocation → inherit); model/stats/tags still route through the seam", () => {
     vi.mocked(formatAgentRuntimeModel).mockClear();
     vi.mocked(formatAgentRuntimeStats).mockClear();
     vi.mocked(buildAgentRuntimeTags).mockClear();
+    vi.mocked(formatAgentRuntimeThinking).mockClear();
 
     // 1. runtime.thinking wins.
     const runtimeRec = fixtureRecord({ runtime: { provider: "p", modelId: "m", thinking: "high" } });
@@ -204,9 +205,11 @@ describe("ConversationViewer header (S02-B-T01)", () => {
     const bareRec = fixtureRecord({ runtime: undefined, invocation: undefined });
     expect(makeViewer(bareRec, undefined).lines[2]).toContain("thinking: inherit");
 
-    // Model/stats/tags still go through the agent-runtime.ts seam on every
-    // render (REF-S02-B-SEAM) — only the thinking fallback chain is inlined,
-    // a registered Seam Exception (see Evidence Seam Exception Record).
+    // Model/stats/tags/thinking all go through the agent-runtime.ts seam on
+    // every render (REF-S02-B-SEAM, REF-S03-A-SEAM) — nothing is inlined.
+    expect(formatAgentRuntimeThinking).toHaveBeenCalledWith(runtimeRec);
+    expect(formatAgentRuntimeThinking).toHaveBeenCalledWith(invocationRec);
+    expect(formatAgentRuntimeThinking).toHaveBeenCalledWith(bareRec);
     expect(formatAgentRuntimeModel).toHaveBeenCalledWith(runtimeRec);
     expect(formatAgentRuntimeModel).toHaveBeenCalledWith(invocationRec);
     expect(formatAgentRuntimeModel).toHaveBeenCalledWith(bareRec);

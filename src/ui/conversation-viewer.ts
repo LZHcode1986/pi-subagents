@@ -10,7 +10,7 @@ import { type Component, Input, matchesKey, type TUI, truncateToWidth, visibleWi
 import { extractText } from "../context.js";
 import type { AgentRecord } from "../types.js";
 import { getLifetimeTotal, getSessionContextPercent } from "../usage.js";
-import { buildAgentRuntimeTags, formatAgentRuntimeModel, formatAgentRuntimeStats } from "./agent-runtime.js";
+import { buildAgentRuntimeTags, formatAgentRuntimeModel, formatAgentRuntimeStats, formatAgentRuntimeThinking } from "./agent-runtime.js";
 import type { Theme } from "./agent-widget.js";
 import { type AgentActivity, buildInvocationTags, describeActivity, fgPreservingNestedStyles, getDisplayName, getPromptModeLabel } from "./agent-widget.js";
 import { createViewerKeys, type ViewerKeybindings, type ViewerKeys } from "./viewer-keys.js";
@@ -190,16 +190,13 @@ export class ConversationViewer implements Component {
       `${statusIcon} ${th.bold(name)}${modeTag}  ${th.fg("muted", this.record.description)} ${th.fg("dim", "·")} ${fgPreservingNestedStyles(th, "dim", headerParts.join(" · "))}`,
     ));
     // Line 2 — runtime info: real model (formatAgentRuntimeModel: runtime
-    // provider/model → invocation → "inherit") and mode tags
-    // (buildAgentRuntimeTags: background/inherit-context/worktree, only when
-    // set) via the agent-runtime.ts seam (REF-S02-B-SEAM). Thinking renders
-    // the inline fallback chain runtime → invocation → "inherit" (registered
-    // Seam Exception — see Evidence Seam Exception Record: the thinking
-    // formatter previously added to agent-runtime.ts exceeded the admitted
-    // scope and was reverted; a later stage moves it back into the seam).
+    // provider/model → invocation → "inherit"), thinking
+    // (formatAgentRuntimeThinking: runtime → invocation → "inherit") and mode
+    // tags (buildAgentRuntimeTags: background/inherit-context/worktree, only
+    // when set) via the agent-runtime.ts seam (REF-S02-B-SEAM, REF-S03-A-SEAM).
     const infoParts = [
       formatAgentRuntimeModel(this.record),
-      `thinking: ${this.record.runtime?.thinking ?? this.record.invocation?.thinking ?? "inherit"}`,
+      `thinking: ${formatAgentRuntimeThinking(this.record)}`,
       ...buildAgentRuntimeTags(this.record, activity),
     ];
     lines.push(row(th.fg("dim", `  ${infoParts.join(" · ")}`)));
