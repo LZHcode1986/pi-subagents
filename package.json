@@ -36,6 +36,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "vitest run e2e --reporter=verbose",
+    "test:e2e:playwright": "playwright test --config test/e2e/playwright/playwright.config.ts",
     "typecheck": "tsc --noEmit",
     "lint": "biome check src/ test/",
     "lint:fix": "biome check --fix src/ test/"
@@ -43,6 +44,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.4.14",
     "@types/node": "^25.5.0",
+    "playwright": "^1.62.1",
     "typescript": "^6.0.0",
     "vitest": "^4.0.18"
   },
