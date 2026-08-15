@@ -11,11 +11,11 @@
  *  - wait for pi-web readiness, and tear everything down afterwards
  *    (no stray processes / ports).
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { chromium, type Page } from "playwright/test";
 
 /** Repo root = <repo>/pi-subagents/test/e2e/playwright -> up 4. */
@@ -32,6 +32,13 @@ export const PI_SUBAGENTS_ROOT = join(REPO_ROOT, "pi-subagents");
  * FleetList below-editor widget is actually enabled and observable — the repo
  * root's own `.pi/subagents.json` sets `fleetView: false`, which would keep the
  * fleet panel invisible and make the matrix-g Fleet assertions vacuous.
+ *
+ * The fixture's `.pi/settings.json` points the `extensions` entry at the
+ * pi-subagents package via a RELATIVE path (`../../../../..` — resolved by pi
+ * against the PROJECT config dir `<project>/.pi` per package-manager
+ * `getBaseDirForScope("project")`, i.e. `<repo>/pi-subagents`) so the fixture
+ * carries no machine-specific absolute path and stays reproducible across
+ * checkouts/CI (S06-A-F001 secondary fix).
  */
 export const FLEET_PROJECT_DIR = join(PI_SUBAGENTS_ROOT, "test", "e2e", "fixtures", "fleet-project");
 
@@ -193,8 +200,18 @@ export async function startPiWeb(mockPort: number): Promise<PiWebHandle> {
   return { port, baseUrl, proc, agentDir };
 }
 
-export function stopProcess(proc: ChildProcess | undefined, label: string): void {
-  if (!proc || proc.exitCode !== null) return;
+/**
+ * Terminate a detached process tree (SIGTERM → SIGKILL after 5s) and resolve
+ * only once the process has actually exited. Callers MUST await this so the
+ * test process never finishes while pi-web/mock children are still alive or
+ * their ports not yet released (S06-A-F001 secondary fix: afterAll 异步清理
+ * 未 await)。
+ */
+export async function stopProcess(proc: ChildProcess | undefined, label: string): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  // A process killed by a signal keeps `exitCode === null` (only `signalCode` is
+  // set), so "exited" must accept either an exit code or a signal code.
+  const exited = () => proc.exitCode !== null || proc.signalCode !== null;
   const killTree = (sig: NodeJS.Signals) => {
     try {
       // Negative pid = the whole process group (spawned detached).
@@ -209,12 +226,19 @@ export function stopProcess(proc: ChildProcess | undefined, label: string): void
   };
   killTree("SIGTERM");
   const deadline = Date.now() + 5000;
-  const timer = setInterval(() => {
-    if (proc.exitCode !== null || Date.now() > deadline) {
-      clearInterval(timer);
-      if (proc.exitCode === null) killTree("SIGKILL");
-    }
-  }, 200);
+  await new Promise<void>((resolveExited) => {
+    const timer = setInterval(() => {
+      if (exited() || Date.now() > deadline) {
+        clearInterval(timer);
+        if (!exited()) {
+          console.warn(`[e2e] ${label} did not exit within 5s of SIGTERM; sending SIGKILL`);
+          killTree("SIGKILL");
+        }
+        resolveExited();
+      }
+    }, 200);
+  });
+  console.log(`[e2e] ${label} exited (${proc.exitCode ?? proc.signalCode ?? "unknown"})`);
 }
 
 export const ARTIFACTS_DIR = join(PI_SUBAGENTS_ROOT, "test", "e2e", "playwright", "artifacts");

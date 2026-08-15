@@ -14,7 +14,7 @@
  *   - `E2E-SLOW-SUBAGENT-TRIGGER` (and no tool history)  → emit an `Agent`
  *     tool call for a BACKGROUND subagent whose prompt carries `E2E-SLOW-MODE`;
  *   - `E2E-SLOW-FG-TRIGGER` (and no tool history)        → emit an `Agent`
- *     tool call for a FOREGROUND subagent whose prompt carries `E2E-SLOW-MODE`
+ *     tool call for a FOREGROUND subagent whose prompt carries `E2E-SLOW-MODE-FG`
  *     (foreground so the FleetList row stays visible + live-ticking for the
  *     whole 30s window instead of only the ~4s finished-linger);
  *   - last user message contains `E2E-SLOW-MODE`        → wait MOCK_SLOW_MS
@@ -22,7 +22,11 @@
  *   - anything else                                      → plain "Mock OK."
  *     (includes subagent turns and the main agent's post-tool continuation).
  *
- * GET /__state returns { requests, toolCalls, slowResponses } for diagnostics.
+ * GET /__state returns { requests, toolCalls, slowResponses, slowFgResponses }
+ * for diagnostics. slowResponses / slowFgResponses count slow responses only
+ * once they are actually SENT (not on request arrival), so e2e matrix g can use
+ * slowFgResponses as the subagent-completion precondition (S06-A-F001
+ * FLEET_LIFECYCLE_ORACLE_GAP) without background-slow noise.
  */
 import http from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,10 +35,11 @@ const FAST_TRIGGER = "E2E-SUBAGENT-TRIGGER";
 const SLOW_TRIGGER = "E2E-SLOW-SUBAGENT-TRIGGER";
 const SLOW_FG_TRIGGER = "E2E-SLOW-FG-TRIGGER";
 const SLOW_MARKER = "E2E-SLOW-MODE";
+const SLOW_FG_MARKER = "E2E-SLOW-MODE-FG";
 const SLOW_MS = Number(process.env.MOCK_SLOW_MS ?? 30000);
 const PORT = Number(process.env.MOCK_PORT ?? 34149);
 
-const state = { requests: 0, toolCalls: 0, slowResponses: 0 };
+const state = { requests: 0, toolCalls: 0, slowResponses: 0, slowFgResponses: 0 };
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -55,7 +60,7 @@ function toolCallArgs(mode) {
         }
       : mode === "slow-fg"
         ? {
-            prompt: "E2E-SLOW-MODE task: wait, then reply with the single word OK.",
+            prompt: "E2E-SLOW-MODE-FG task: wait, then reply with the single word OK.",
             description: "e2e slow fg task",
             subagent_type: "general",
           }
@@ -112,6 +117,7 @@ const server = http.createServer((req, res) => {
     const wantsSlow = lastUser.includes(SLOW_TRIGGER) && !awaitingToolResult;
     const wantsSlowFg = lastUser.includes(SLOW_FG_TRIGGER) && !awaitingToolResult;
     const isSlowSubagent = lastUser.includes(SLOW_MARKER);
+    const isSlowFgSubagent = lastUser.includes(SLOW_FG_MARKER);
     let respondToolCall = false;
     let slow = false;
     if (wantsFast) {
@@ -125,12 +131,19 @@ const server = http.createServer((req, res) => {
       state.toolCalls++;
     } else if (isSlowSubagent) {
       slow = true;
-      state.slowResponses++;
     }
     console.log(
-      `[mock] req=${state.requests} stream=${stream} fast=${wantsFast} slowSub=${isSlowSubagent} awaitingToolResult=${awaitingToolResult} -> ${respondToolCall ? "TOOL_CALL" : slow ? "SLOW_PLAIN" : "PLAIN"}`,
+      `[mock] req=${state.requests} stream=${stream} fast=${wantsFast} slowSub=${isSlowSubagent} fg=${isSlowFgSubagent} awaitingToolResult=${awaitingToolResult} -> ${respondToolCall ? "TOOL_CALL" : slow ? "SLOW_PLAIN" : "PLAIN"} lastUser=${JSON.stringify(lastUser.slice(0, 60))} ts=${Date.now()}`,
     );
     if (slow && SLOW_MS > 0) await sleep(SLOW_MS);
+    if (slow) {
+      // Completion signal: count a slow response only once it is actually sent
+      // (not when its request arrives), so e2e matrix g can use
+      // `/__state` slowFgResponses as the subagent-completion precondition
+      // (S06-A-F001 FLEET_LIFECYCLE_ORACLE_GAP).
+      state.slowResponses++;
+      if (isSlowFgSubagent) state.slowFgResponses++;
+    }
 
     const plainText = "Mock OK.";
     const args = toolCallArgs(wantsSlow ? "slow" : wantsSlowFg ? "slow-fg" : "fast");

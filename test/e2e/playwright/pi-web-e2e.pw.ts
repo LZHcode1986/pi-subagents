@@ -9,8 +9,9 @@
  *   d. /agent-view <id> 直达查看器（不经菜单）
  *   e. 无效 id → notify "Agent <id> not found"，不崩溃
  *   f. running 代理的 5 选项菜单 + Stop 操作闭环
- *   g. FleetList 回归（真实渲染：代理行 + hint + main 行 + 运行中 elapsed tick +
- *      完成后 widget 清除；聊天区正常渲染/可继续对话，无未捕获异常）
+ *   g. FleetList 回归（真实渲染：代理行 + hint + main 行 + 运行中 elapsed tick
+ *      （秒数绑定慢子代理行）+ 运行窗口内 widget 持续存在（多次采样）+
+ *      完成信号前置 + 完成后 widget 清除；聊天区正常渲染/可继续对话，无未捕获异常）
  *
  * 契约要点（REF-S06-A-SEAM / REF-S06-A-ACCEPTANCE / REF-S06-A-ORACLE）：
  *  - 扩展（pi-subagents）真实加载、真实执行；仅模型层被 mock；
@@ -31,25 +32,24 @@
  *    （pi-web 预设只含 read/bash/edit/write；不加则 LLM 无法调用扩展工具——
  *    这是宿主会话配置，不是 mock 扩展）。
  */
-import { test, expect, type Browser, type BrowserContext, type Page } from "playwright/test";
+
 import type { ChildProcess } from "node:child_process";
+import { type Browser, type BrowserContext, expect, type Page, test } from "playwright/test";
 import {
-  ARTIFACTS_DIR,
-  FLEET_PROJECT_DIR,
   cancelPanel,
   cleanupTempDir,
   dialogOf,
   ensureArtifactsDir,
+  FLEET_PROJECT_DIR,
   launchBrowser,
   openAgentView,
   openAgentViewRunning,
+  type PiWebHandle,
   screenshot,
   sendMessage,
   startMockServer,
   startPiWeb,
   stopProcess,
-  waitForHttp,
-  type PiWebHandle,
 } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
@@ -68,6 +68,7 @@ const pageErrors: string[] = [];
 const consoleErrors: string[] = [];
 
 let agentId = "";
+let mockStateUrl = "";
 
 const openAgentViewSafe = async (): Promise<{ id: string | null; empty: boolean }> => {
   try {
@@ -81,6 +82,7 @@ test.beforeAll(async () => {
   ensureArtifactsDir();
   const mock = await startMockServer(30_000);
   mockProc = mock.proc;
+  mockStateUrl = `http://127.0.0.1:${mock.port}/__state`;
   piWeb = await startPiWeb(mock.port);
 
   browser = await launchBrowser();
@@ -115,8 +117,10 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
   await context?.close().catch(() => {});
   await browser?.close().catch(() => {});
-  stopProcess(piWeb?.proc, "pi-web");
-  stopProcess(mockProc, "mock");
+  // S06-A-F001 secondary fix: stopProcess 是异步清理（含退出确认），必须 await，
+  // 否则测试进程可能在 pi-web/mock 子进程尚未退出时结束（残留进程/端口）。
+  await stopProcess(piWeb?.proc, "pi-web");
+  await stopProcess(mockProc, "mock");
   cleanupTempDir(piWeb?.agentDir);
 });
 
@@ -281,7 +285,7 @@ test("矩阵 f: running 代理详情菜单（5 选项含 Stop）+ Stop 闭环", 
   await cancelPanel(page);
 });
 
-test("矩阵 g: FleetList 真实渲染 — 代理行 + hint + main + 运行中 tick + 完成后清除 + 聊天回归", async () => {
+test("矩阵 g: FleetList 真实渲染 — 代理行 + hint + main + 运行中 tick + 持续存在 + 完成后清除 + 聊天回归", async () => {
   test.setTimeout(240_000);
   await cancelPanel(page);
   // 主会话历史仍在渲染（含子代理完成通知）
@@ -293,8 +297,29 @@ test("矩阵 g: FleetList 真实渲染 — 代理行 + hint + main + 运行中 t
   // belowEditor widget 应在子代理会话创建后注册并渲染出代理行。pi-web 0.8.8
   // 客户端把扩展 widget 渲染为可折叠 trigger chip（仅 2–3 行的 widget 自动
   // 展开；fleet 至少 4 行 → 折叠 chip），因此先等 chip、点击展开面板再断言。
+  // S06-A-F001（FLEET_LIFECYCLE_ORACLE_GAP）修复①：Fleet 断言限定在 fleet
+  // widget 自己的 DOM 子树内——trigger 按 `span.extension-widget-key` 定位，
+  // 内容按 trigger id → panel aria-labelledby 关联定位，不再依赖页面级全局
+  // 文本匹配（可能匹配到非 Fleet 元素/其他 widget）。
+  //
+  // 清除前置条件（S06-A-F001 修复③的后半）：先确认慢子代理【确实完成】。
+  // 完成信号取 mock 模型服务器的权威计数 `slowFgResponses`（仅本次前台慢
+  // 子代理的最终模型响应发出时自增，不受矩阵 f 后台慢子代理残留影响）——
+  // 基线在触发【之前】采集，保证基线必然早于 ~30s 后的完成时刻（无竞态；
+  // 聊天区"完成消息"计数不可靠：pi-web 聊天区折叠/视口外消息不贡献到
+  // document.body.innerText，完成消息可能在 DOM 但不在 innerText 中）。
+  // 只有完成信号到达后才断言 widget 清除（30s 运行窗口内的持续存在已由
+  // 下方多次采样保证）。
+  const readSlowFgResponses = async (): Promise<number> => {
+    const res = await fetch(mockStateUrl);
+    const st = (await res.json()) as { slowFgResponses?: number };
+    return st.slowFgResponses ?? 0;
+  };
+  const slowFgBase = await readSlowFgResponses();
   await sendMessage(page, TRIGGER_SLOW_FG);
-  const fleetTrigger = page.locator("button.extension-widget-trigger", { hasText: "fleet" });
+  const fleetTrigger = page
+    .locator("button.extension-widget-trigger")
+    .filter({ has: page.locator("span.extension-widget-key", { hasText: "fleet" }) });
   const appearDeadline = Date.now() + 90_000;
   while (Date.now() < appearDeadline) {
     if ((await fleetTrigger.count()) > 0) break;
@@ -304,46 +329,88 @@ test("矩阵 g: FleetList 真实渲染 — 代理行 + hint + main + 运行中 t
     await fleetTrigger.count(),
     "FleetList widget 应渲染（fixture 项目 fleetView: true，扩展真实注册 belowEditor widget）",
   ).toBeGreaterThan(0);
+
+  const triggerId = await fleetTrigger.getAttribute("id");
+  expect(triggerId, "fleet trigger 应带 id（供 aria-labelledby 关联 panel）").toBeTruthy();
   await fleetTrigger.click();
-  const fleetPre = page.locator("pre.extension-widget-content");
+  const fleetPre = page
+    .locator(`section.extension-widget-panel[aria-labelledby="${triggerId}"]`)
+    .locator("pre.extension-widget-content");
   await fleetPre.waitFor({ timeout: 10_000 });
   await screenshot(page, "11-fleet-list-running.png");
 
-  // 行内容断言：hint（inactive）/ main 行（选中态 ●）/ 代理行（description）/ 右侧统计
+  // 行内容断言（fleet widget 子树内）：hint（inactive）/ main 行（选中态 ●）/ 代理行（description）/ 右侧统计
   const fleetText = (await fleetPre.textContent()) ?? "";
   expect(fleetText, "FleetList hint 行").toContain("← for agents");
   expect(fleetText, "FleetList main 行").toContain("● main");
   expect(fleetText, "代理行应含子代理 description").toContain("e2e slow fg task");
   expect(fleetText, "代理行右侧应有 tokens 统计").toMatch(/↓\s*[\d.]+k?\s*tokens/);
-  expect(fleetText, "代理行右侧应有运行秒数").toMatch(/\b\d+s\b/);
 
-  // 运行中 tick：FleetList 200ms 重渲染，elapsed 秒数应递增（偶发跨完成边界则重试一次）
-  const readElapsed = async (): Promise<number> => {
-    const t = (await fleetPre.textContent()) ?? "";
-    const m = t.match(/\b(\d+)s\b/);
+  // 运行中 tick：elapsed 秒数【绑定到慢子代理自己的行】——按 description 定位行、
+  // 只读该行右侧的秒数（"Ns · ↓ tokens"），不再取全局首个秒数（S06-A-F001
+  // 修复②：全局首个秒数可能来自其他代理行/旧内容）。
+  const SLOW_ROW_MARKER = "e2e slow fg task";
+  const slowRowElapsed = (text: string): number => {
+    const line = text.split("\n").find((l) => l.includes(SLOW_ROW_MARKER));
+    const m = line?.match(/(\d+)s\s*·\s*↓/);
     return m ? Number(m[1]) : -1;
   };
+  expect(slowRowElapsed(fleetText), "慢子代理行应有运行秒数").toBeGreaterThanOrEqual(0);
   let ticked = false;
   let tickPair = "";
   for (let attempt = 0; attempt < 2 && !ticked; attempt++) {
-    const e1 = await readElapsed();
+    const e1 = slowRowElapsed((await fleetPre.textContent()) ?? "");
     await page.waitForTimeout(3_000);
-    const e2 = await readElapsed();
+    const e2 = slowRowElapsed((await fleetPre.textContent()) ?? "");
     tickPair = `${e1}s → ${e2}s`;
-    ticked = e2 > e1;
+    ticked = e2 > e1 && e1 >= 0;
   }
-  expect(ticked, `运行中 elapsed 应递增（${tickPair}）`).toBeTruthy();
+  expect(ticked, `慢子代理行 elapsed 应递增（${tickPair}）`).toBeTruthy();
+
+  // 运行窗口内 widget 持续存在：多次采样断言 Fleet trigger 与慢子代理行在子代理
+  // 仍 running 期间不消失（S06-A-F001 修复③的前半：若 Fleet 在子代理运行中提前
+  // 注销，此处采样即失败，杜绝"提前清除仍通过"的假绿）。
+  for (let sample = 1; sample <= 3; sample++) {
+    await page.waitForTimeout(4_000);
+    expect(
+      await fleetTrigger.count(),
+      `运行窗口第 ${sample} 次采样：FleetList trigger 应持续存在`,
+    ).toBeGreaterThan(0);
+    expect(
+      (await fleetPre.textContent()) ?? "",
+      `运行窗口第 ${sample} 次采样：慢子代理行应仍在`,
+    ).toContain(SLOW_ROW_MARKER);
+  }
 
   // Fleet 展示期间输入区可用（交互表面不崩溃）
   expect(await page.locator('textarea[placeholder*="Message"]').isEnabled()).toBeTruthy();
 
-  // 完成后 FleetList 应自行清除（finished linger ~4s 后 widget 移除，客户端 chip 消失）
+  // 完成信号轮询：慢子代理最终模型响应发出后 slowFgResponses 超过触发前基线
+  //（该基线在触发前采集，必然早于 ~30s 后的完成时刻，无竞态）。
+  const slowFgDeadline = Date.now() + 90_000;
+  let completed = false;
+  let maxObserved = slowFgBase;
+  while (Date.now() < slowFgDeadline) {
+    const n = await readSlowFgResponses();
+    maxObserved = Math.max(maxObserved, n);
+    if (n > slowFgBase) {
+      completed = true;
+      break;
+    }
+    await page.waitForTimeout(1_000);
+  }
+  expect(
+    completed,
+    `慢子代理完成信号（mock slowFgResponses 应超过触发前基线 ${slowFgBase}）应到达（观察峰值 ${maxObserved}）`,
+  ).toBeTruthy();
+
+  // 完成后 FleetList 才清除（finished linger ~4s 后 widget 移除，客户端 chip 消失）
   const clearDeadline = Date.now() + 60_000;
   while (Date.now() < clearDeadline) {
     if ((await fleetTrigger.count()) === 0) break;
     await page.waitForTimeout(1_000);
   }
-  expect(await fleetTrigger.count(), "子代理完成后 FleetList 应清除（linger 后 drop out）").toBe(0);
+  expect(await fleetTrigger.count(), "慢子代理完成后 FleetList 才清除（linger 后 drop out）").toBe(0);
 
   // 普通对话仍可往返（mock 模型 → 明文回复）
   const before = (await page.evaluate(() => document.body.innerText)).split("Mock OK.").length - 1;
