@@ -10,12 +10,13 @@ import { type Component, Input, matchesKey, type TUI, truncateToWidth, visibleWi
 import { extractText } from "../context.js";
 import type { AgentRecord } from "../types.js";
 import { getLifetimeTotal, getSessionContextPercent } from "../usage.js";
+import { buildAgentRuntimeTags, formatAgentRuntimeModel, formatAgentRuntimeStats } from "./agent-runtime.js";
 import type { Theme } from "./agent-widget.js";
-import { type AgentActivity, buildInvocationTags, describeActivity, fgPreservingNestedStyles, formatDuration, formatSessionTokens, getDisplayName, getPromptModeLabel } from "./agent-widget.js";
+import { type AgentActivity, buildInvocationTags, describeActivity, fgPreservingNestedStyles, getDisplayName, getPromptModeLabel } from "./agent-widget.js";
 import { createViewerKeys, type ViewerKeybindings, type ViewerKeys } from "./viewer-keys.js";
 
-/** Base lines consumed by chrome: top border + header + header sep + footer sep + footer + bottom border. */
-const CHROME_LINES_BASE = 6;
+/** Base lines consumed by chrome: top border + header + runtime info line + header sep + footer sep + footer + bottom border. */
+const CHROME_LINES_BASE = 7;
 const MIN_VIEWPORT = 3;
 /** Height ceiling shared by the overlay's `maxHeight` and the viewer's internal viewport cap. */
 export const VIEWPORT_HEIGHT_PCT = 70;
@@ -147,20 +148,61 @@ export class ConversationViewer implements Component {
         : this.record.status === "error"
           ? th.fg("error", "✗")
           : th.fg("dim", "○");
-    const duration = formatDuration(this.record.startedAt, this.record.completedAt);
+    const activity = this.activity;
+    const toolUses = activity?.toolUses ?? this.record.toolUses;
 
-    const headerParts: string[] = [duration];
-    const toolUses = this.activity?.toolUses ?? this.record.toolUses;
-    if (toolUses > 0) headerParts.unshift(`${toolUses} tool${toolUses === 1 ? "" : "s"}`);
-    const tokens = getLifetimeTotal(this.activity?.lifetimeUsage);
-    if (tokens > 0) {
-      const percent = getSessionContextPercent(this.activity?.session);
-      headerParts.push(formatSessionTokens(tokens, percent, th, this.record.compactionCount));
+    // Line 1 stats (turns · tokens(context%) · duration) are rendered by the
+    // agent-runtime.ts seam `formatAgentRuntimeStats` (REF-S02-B-SEAM), which
+    // omits unavailable fields. The viewer restores the acceptance fallbacks
+    // (REF-S02-B-ACCEPTANCE) for exactly those omissions — a header field
+    // never renders blank:
+    // - turns: no live turn count (agent finished / malformed activity) → "—"
+    //   (the guard also keeps the seam from rendering "↻undefined");
+    // - tokens: zero lifetime usage → "—";
+    // - context%: tokens > 0 but session context% unavailable → "(—%)".
+    // The seam line contains no internal " · " in the fallback cases below
+    // (the only inner " · " lives inside the tokens part's percent
+    // annotation, which only exists when contextPercent is present), so
+    // splitting the seam output to patch in fallbacks is unambiguous.
+    const statsActivity = activity?.turnCount != null ? activity : undefined;
+    const tokens = getLifetimeTotal(statsActivity?.lifetimeUsage ?? this.record.lifetimeUsage);
+    const contextPercent = getSessionContextPercent(statsActivity?.session ?? this.record.session);
+    const statsParts = formatAgentRuntimeStats(this.record, statsActivity, th).split(" · ");
+    if (statsActivity === undefined) statsParts.unshift("—"); // seam omitted turns
+    if (tokens === 0) {
+      // Seam omitted the tokens part — insert the fallback before duration.
+      statsParts.splice(statsParts.length - 1, 0, "—");
+    } else if (contextPercent === null) {
+      // Seam rendered tokens without context% — append the "(—%)" annotation.
+      const tokensIdx = statsParts.length - 2;
+      const tokensPart = statsParts[tokensIdx];
+      if (tokensPart !== undefined) {
+        statsParts[tokensIdx] = `${tokensPart} (${th.fg("dim", "—%")})`;
+      }
     }
+    const stats = statsParts.join(" · ");
+
+    const headerParts: string[] = [];
+    if (toolUses > 0) headerParts.push(`${toolUses} tool${toolUses === 1 ? "" : "s"}`);
+    headerParts.push(stats);
 
     lines.push(row(
       `${statusIcon} ${th.bold(name)}${modeTag}  ${th.fg("muted", this.record.description)} ${th.fg("dim", "·")} ${fgPreservingNestedStyles(th, "dim", headerParts.join(" · "))}`,
     ));
+    // Line 2 — runtime info: real model (formatAgentRuntimeModel: runtime
+    // provider/model → invocation → "inherit") and mode tags
+    // (buildAgentRuntimeTags: background/inherit-context/worktree, only when
+    // set) via the agent-runtime.ts seam (REF-S02-B-SEAM). Thinking renders
+    // the inline fallback chain runtime → invocation → "inherit" (registered
+    // Seam Exception — see Evidence Seam Exception Record: the thinking
+    // formatter previously added to agent-runtime.ts exceeded the admitted
+    // scope and was reverted; a later stage moves it back into the seam).
+    const infoParts = [
+      formatAgentRuntimeModel(this.record),
+      `thinking: ${this.record.runtime?.thinking ?? this.record.invocation?.thinking ?? "inherit"}`,
+      ...buildAgentRuntimeTags(this.record, activity),
+    ];
+    lines.push(row(th.fg("dim", `  ${infoParts.join(" · ")}`)));
     const invocationLine = this.invocationLine();
     if (invocationLine) lines.push(row(invocationLine));
     lines.push(hrMid);
