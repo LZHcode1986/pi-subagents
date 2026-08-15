@@ -11,16 +11,17 @@
  *   Esc close) and content rendering unchanged;
  * - usable at 92 columns (HP-001): long fields truncate, no line overflows.
  *
- * The seam (REF-S02-B-SEAM, REF-S03-A-SEAM) is exercised for REAL:
- * agent-runtime.ts is spied (vi.mock spy:true) but never stubbed — its real
- * implementations run, so the literal assertions below prove the header values
- * are the actual outputs of formatAgentRuntimeModel / formatAgentRuntimeStats
- * / buildAgentRuntimeTags / formatAgentRuntimeThinking.
- * The stats line keeps its formatting on the seam; only the fallback
- * rendering for unavailable fields ("—", "(—%)") lives in the viewer
- * (REF-S02-B-ACCEPTANCE). The thinking fallback chain (runtime → invocation
- * → inherit) routes through formatAgentRuntimeThinking (REF-S03-A-SEAM) —
- * the S02-B inline Seam Exception is resolved.
+ * The seam (REF-S02-B-SEAM, REF-S03-A-SEAM, REF-S05-A-SEAM) is exercised for
+ * REAL: agent-runtime.ts is spied (vi.mock spy:true) but never stubbed — its
+ * real implementations run, so the literal assertions below prove the header
+ * values are the actual outputs of formatAgentRuntimeModel /
+ * formatAgentRuntimeStats / buildAgentRuntimeTags / formatAgentRuntimeThinking.
+ * The missing-field fallbacks for unavailable fields ("—", "(—%)") are
+ * provided by the seam itself (REF-S05-A-SEAM) — the viewer has NO fallback
+ * branches (seam-proof: the raw activity is passed through and the seam's
+ * real output is asserted verbatim). The thinking fallback chain (runtime →
+ * invocation → inherit) routes through formatAgentRuntimeThinking
+ * (REF-S03-A-SEAM) — the S02-B inline Seam Exception is resolved.
  */
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
@@ -154,6 +155,8 @@ describe("ConversationViewer header (S02-B-T01)", () => {
     });
     // No activity (agent finished, activity removed), no usage → turns and
     // tokens unavailable; no runtime/invocation → model/thinking unknown.
+    // The "—" fallbacks come from the seam (REF-S05-A-SEAM) — the viewer has
+    // no fallback branch for them.
     const { viewer, lines } = makeViewer(record, undefined);
     expect(() => viewer.render(PANEL_WIDTH)).not.toThrow();
 
@@ -179,7 +182,8 @@ describe("ConversationViewer header (S02-B-T01)", () => {
 
     const line1 = lines[1];
     // tokens are shown, but the missing context% renders an explicit "—"
-    // annotation instead of being silently omitted.
+    // annotation instead of being silently omitted — provided by the seam
+    // (REF-S05-A-SEAM), not by a viewer fallback branch.
     expect(line1).toContain("33.8k token (—%)");
     expect(line1).toContain("↻5≤30");
     expect(line1).toContain("12.3s");
@@ -308,6 +312,7 @@ describe("ConversationViewer header (S02-B-T01)", () => {
   });
 
   it("falls back to — for turns when activity exists but has no turn count (no ↻undefined)", () => {
+    vi.mocked(formatAgentRuntimeStats).mockClear();
     const record = fixtureRecord({
       runtime: { provider: "p", modelId: "m", thinking: "high" },
     });
@@ -320,5 +325,9 @@ describe("ConversationViewer header (S02-B-T01)", () => {
     expect(line1).toContain("—"); // turns unavailable → fallback
     expect(line1).toContain("33.8k token (45%)"); // record usage still shown
     expect(line1).not.toContain("↻undefined");
+    // Seam proof (REF-S05-A-SEAM): the viewer passes the RAW malformed
+    // activity straight to the seam — no turnCount guard, no "—" unshift.
+    // The fallback text comes from the seam's real implementation.
+    expect(formatAgentRuntimeStats).toHaveBeenCalledWith(record, malformedActivity, expect.anything());
   });
 });

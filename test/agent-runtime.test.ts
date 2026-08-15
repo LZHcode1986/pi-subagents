@@ -6,6 +6,11 @@
  * - formatAgentRuntimeStats(record, activity, theme): turns/context%/tokens/duration,
  *   reusing usage.ts (getLifetimeTotal / getSessionContextPercent) and agent-widget.ts
  *   helpers (formatTurns / formatSessionTokens / formatDuration)
+ *
+ * REF-S05-A-SEAM: missing-field fallbacks are provided HERE (the single fallback
+ * provider for all three UIs) — missing turns → "—", zero tokens → "—", tokens
+ * present but context% missing → "(—%)". With full data the output is unchanged
+ * from S01 (signature + existing output compatibility).
  * - buildAgentRuntimeTags(record, activity): background / inherit-context / worktree
  * - formatAgentRuntimeThinking(record): thinking fallback chain runtime → invocation → "inherit"
  *
@@ -128,7 +133,7 @@ describe("formatAgentRuntimeThinking", () => {
 });
 
 describe("formatAgentRuntimeStats", () => {
-  it("renders turns · tokens(context%) · duration via the shared helpers", () => {
+  it("renders turns · tokens(context%) · duration via the shared helpers (full data, S01 output unchanged)", () => {
     const record = makeRecord({ startedAt: 0, completedAt: 12_300 });
     const activity = makeActivity({
       turnCount: 5,
@@ -141,23 +146,25 @@ describe("formatAgentRuntimeStats", () => {
     );
   });
 
-  it("omits max-turn suffix when maxTurns is undefined and omits zero tokens", () => {
+  it("renders ↻5 without max-turn suffix and falls back to — for zero tokens (REF-S05-A-SEAM)", () => {
     const record = makeRecord({ startedAt: 0, completedAt: 12_300 });
     const activity = makeActivity({ turnCount: 5 });
-    expect(formatAgentRuntimeStats(record, activity, theme)).toBe("↻5 · 12.3s");
+    expect(formatAgentRuntimeStats(record, activity, theme)).toBe("↻5 · — · 12.3s");
   });
 
-  it("omits percent annotation when no session is available", () => {
+  it("falls back to (—%) when tokens exist but no session is available (REF-S05-A-SEAM)", () => {
     const record = makeRecord({ startedAt: 0, completedAt: 12_300 });
     const activity = makeActivity({
       turnCount: 5,
       maxTurns: 30,
       lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
     });
-    expect(formatAgentRuntimeStats(record, activity, theme)).toBe("↻5≤30 · 12.4k token · 12.3s");
+    expect(formatAgentRuntimeStats(record, activity, theme)).toBe(
+      "↻5≤30 · 12.4k token (<dim>—%</dim>) · 12.3s",
+    );
   });
 
-  it("omits percent annotation when the session reports null percent", () => {
+  it("falls back to (—%) when the session reports null percent (REF-S05-A-SEAM)", () => {
     const record = makeRecord({ startedAt: 0, completedAt: 12_300 });
     const activity = makeActivity({
       turnCount: 5,
@@ -165,16 +172,31 @@ describe("formatAgentRuntimeStats", () => {
       session: makeSession(null),
       lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
     });
-    expect(formatAgentRuntimeStats(record, activity, theme)).toBe("↻5≤30 · 12.4k token · 12.3s");
+    expect(formatAgentRuntimeStats(record, activity, theme)).toBe(
+      "↻5≤30 · 12.4k token (<dim>—%</dim>) · 12.3s",
+    );
   });
 
-  it("falls back to record.lifetimeUsage and omits turns when no activity is available", () => {
+  it("falls back to record.lifetimeUsage and renders — for turns when no activity is available", () => {
     const record = makeRecord({
       startedAt: 0,
       completedAt: 12_300,
       lifetimeUsage: { input: 1_000, output: 0, cacheWrite: 0 },
     });
-    expect(formatAgentRuntimeStats(record, undefined, theme)).toBe("1.0k token · 12.3s");
+    expect(formatAgentRuntimeStats(record, undefined, theme)).toBe("— · 1.0k token (<dim>—%</dim>) · 12.3s");
+  });
+
+  it("renders — for turns when the activity exists but has no resolved turn count (never ↻undefined)", () => {
+    const record = makeRecord({ startedAt: 0, completedAt: 12_300 });
+    const activity = makeActivity({
+      turnCount: undefined as unknown as number,
+      maxTurns: undefined,
+      session: makeSession(45),
+      lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
+    });
+    expect(formatAgentRuntimeStats(record, activity, theme)).toBe(
+      "— · 12.4k token (<dim>45%</dim>) · 12.3s",
+    );
   });
 
   it("uses record.session context% when activity is absent (ended agent, S01-B-F001)", () => {
@@ -185,7 +207,7 @@ describe("formatAgentRuntimeStats", () => {
       lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
     });
     expect(formatAgentRuntimeStats(record, undefined, theme)).toBe(
-      "12.4k token (<dim>45%</dim>) · 12.3s",
+      "— · 12.4k token (<dim>45%</dim>) · 12.3s",
     );
   });
 
@@ -207,16 +229,31 @@ describe("formatAgentRuntimeStats", () => {
     );
   });
 
-  it("omits context% when neither activity.session nor record.session exists", () => {
+  it("renders (—%) when neither activity.session nor record.session exists (REF-S05-A-SEAM)", () => {
     const record = makeRecord({
       startedAt: 0,
       completedAt: 12_300,
       lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
     });
-    expect(formatAgentRuntimeStats(record, undefined, theme)).toBe("12.4k token · 12.3s");
+    expect(formatAgentRuntimeStats(record, undefined, theme)).toBe(
+      "— · 12.4k token (<dim>—%</dim>) · 12.3s",
+    );
   });
 
-  it("annotates compaction count from the record", () => {
+  it("keeps the (⇊N) compaction annotation and appends (—%) when context% is missing (S02-B compat)", () => {
+    const record = makeRecord({ startedAt: 0, completedAt: 12_300, compactionCount: 2 });
+    const activity = makeActivity({
+      turnCount: 5,
+      maxTurns: 30,
+      session: makeSession(null),
+      lifetimeUsage: { input: 12_000, output: 300, cacheWrite: 100 },
+    });
+    expect(formatAgentRuntimeStats(record, activity, theme)).toBe(
+      "↻5≤30 · 12.4k token (<dim>⇊2</dim>) (<dim>—%</dim>) · 12.3s",
+    );
+  });
+
+  it("annotates compaction count from the record (full data, S01 output unchanged)", () => {
     const record = makeRecord({ startedAt: 0, completedAt: 12_300, compactionCount: 2 });
     const activity = makeActivity({
       turnCount: 5,

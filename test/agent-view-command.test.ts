@@ -20,6 +20,14 @@
  * - `/agent-view <id>` direct-open keeps opening the viewer WITHOUT the menu
  *   (S02-A-T02 accepted behavior unchanged).
  *
+ * S05-A-T01 (AWI-006, REF-S05-A-SEAM/ORACLE): cross-interface consistency —
+ * the list option's stats segment, the Viewer Header stats and the Show
+ * runtime panel stats all consume `formatAgentRuntimeStats` output verbatim
+ * (missing turns → "—", zero tokens → "—", missing context% → "(—%)" come
+ * from the seam alone — index.ts has no UI-side fallback branch), and the
+ * list option's thinking uses `formatAgentRuntimeThinking` (the inline
+ * `runtime?.thinking ?? invocation?.thinking ?? "inherit"` chain is gone).
+ *
  * Two fixture styles:
  * - REAL spawned background agent (live `agentActivity` ⇒ the turns part is
  *   present in the option; proves the activity→option wiring);
@@ -366,11 +374,15 @@ describe("agent-view command — list building (fixture records)", () => {
     const options = select.mock.calls[0][1] as string[];
     expect(options).toHaveLength(1);
     // name · status · model (formatAgentRuntimeModel) · thinking ·
-    // stats (formatAgentRuntimeStats: tokens · duration; no activity ⇒ no turns)
+    // stats (formatAgentRuntimeStats verbatim: no activity ⇒ seam turns
+    // fallback "—"; no session ⇒ seam context% fallback "(—%)"; duration)
     // (S02-A-F001: options carry a stable `[id]` identity prefix)
     expect(options[0]).toBe(
-      "[agent-1] Agent (Alpha agent) · completed · opencode-go/deepseek-v4-pro · thinking: high · 3.0k token · 5.0s",
+      "[agent-1] Agent (Alpha agent) · completed · opencode-go/deepseek-v4-pro · thinking: high · — · 3.0k token (—%) · 5.0s",
     );
+    // The stats segment is the seam output verbatim (REF-S05-A-SEAM): no
+    // activity ⇒ seam turns fallback "—"; no session ⇒ seam context% fallback
+    // "(—%)" — index.ts builds no "—"/"(—%)" string itself.
   });
 
   it("falls back to invocation fields for model/thinking", async () => {
@@ -722,7 +734,7 @@ describe("agent-view command — ops menu (S04-A-T01)", () => {
     expect(text).toContain("provider: opencode-go");
     expect(text).toContain("model: opencode-go/deepseek-v4-pro");
     expect(text).toContain("thinking: high");
-    expect(text).toContain("stats: 3.0k token · 5.0s");
+    expect(text).toContain("stats: — · 3.0k token (—%) · 5.0s");
     // HP-001: the panel stays usable within 92 columns.
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(92);
   });
@@ -837,5 +849,214 @@ describe("agent-view command — id direct-open flow (S02-A-T02)", () => {
 
     expect(uiMock.notify).toHaveBeenCalledWith("Agent nested-1 not found", "warning");
     expect(uiMock.custom).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("agent-view — cross-interface consistency + seam proof (S05-A-T01, AWI-006)", () => {
+  let tmpDir: string;
+  let agentDir: string;
+  let prevCwd: string;
+  let prevAgentDir: string | undefined;
+  let prevHome: string | undefined;
+
+  beforeEach(() => {
+    viewerInstances.length = 0;
+    managerFixtures.length = 0;
+    tmpDir = mkdtempSync(join(tmpdir(), "pi-av-cons-"));
+    agentDir = mkdtempSync(join(tmpdir(), "pi-av-cons-agentdir-"));
+    prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    prevHome = process.env.HOME;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HOME = agentDir;
+    prevCwd = process.cwd();
+    mkdirSync(join(tmpDir, ".pi"), { recursive: true });
+    writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+    process.chdir(tmpDir);
+  });
+
+  afterEach(() => {
+    process.chdir(prevCwd);
+    if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevHome == null) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  /** Plain (ANSI-free) theme so rendered strings are exact literals. */
+  const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+
+  /** Rich session with a configurable context% (percent null → missing). */
+  const sessionOf = (percent: number | null) => ({
+    messages: [] as any[],
+    subscribe: vi.fn(() => vi.fn()),
+    dispose: vi.fn(),
+    getSessionStats: () => ({
+      tokens: { input: 20000, output: 13800, cacheWrite: 0 },
+      contextUsage: { percent },
+    }),
+  });
+
+  /** The same record fed to all three UIs: 33.8k lifetime tokens, 12.3s. */
+  function consistencyRecord(overrides: Partial<AgentRecord> = {}): AgentRecord {
+    return fixtureRecord({
+      id: "cons-1",
+      description: "Consistency agent",
+      runtime: { provider: "p", modelId: "m", thinking: "high" },
+      session: sessionOf(45) as any,
+      lifetimeUsage: { input: 20000, output: 13800, cacheWrite: 0 },
+      completedAt: 12300,
+      ...overrides,
+    });
+  }
+
+  /** Live activity matching the record: 5/30 turns, same session/usage. */
+  function consistencyActivity(session: any): any {
+    return {
+      activeTools: new Map(),
+      toolUses: 3,
+      responseText: "",
+      turnCount: 5,
+      maxTurns: 30,
+      session,
+      lifetimeUsage: { input: 20000, output: 13800, cacheWrite: 0 },
+    };
+  }
+
+  /**
+   * REAL ConversationViewer header line 1 (bypasses the file-level module
+   * mock). In production the viewer receives the same activity the list/panel
+   * read from the agentActivity map; in the fixture path that map is empty, so
+   * callers pass `activity` explicitly (undefined → no-activity input, the
+   * byte-identical comparison case).
+   */
+  async function realViewerLine1(record: AgentRecord, activity?: any): Promise<string> {
+    const { ConversationViewer: RealViewer } =
+      await vi.importActual<typeof import("../src/ui/conversation-viewer.js")>("../src/ui/conversation-viewer.js");
+    const tui = { terminal: { rows: 40, columns: 92 }, requestRender: vi.fn() } as any;
+    // The viewer session stub only feeds content lines; the header stats come
+    // from record/activity via the seam, so a bare record (no session) still
+    // renders its header correctly.
+    const session = (record.session ?? sessionOf(45)) as any;
+    const viewer = new RealViewer(tui, session, record, activity, plainTheme, vi.fn());
+    return viewer.render(92)[1];
+  }
+
+  /** Run the list flow and return the option text for the first agent. */
+  async function listOptionText(): Promise<string> {
+    const uiMock = ui();
+    (uiMock.select as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+    const { pi, commands } = makePi();
+    subagentsExtension(pi);
+    await commands.get("agent-view")!.handler([], ctx(uiMock));
+    return (uiMock.select.mock.calls[0][1] as string[])[0];
+  }
+
+  /** Run the ops menu → Show runtime and return the rendered panel text. */
+  async function panelText(uiMock: ReturnType<typeof ui>): Promise<string> {
+    let panelView: { render: (w: number) => string[] } | undefined;
+    (uiMock.custom as ReturnType<typeof vi.fn>).mockImplementation((cb: any) => {
+      panelView = cb(undefined, undefined, undefined, () => undefined);
+      return Promise.resolve(undefined);
+    });
+    const select = uiMock.select as ReturnType<typeof vi.fn>;
+    let calls = 0;
+    select.mockImplementation((_title: string, options: string[]) => {
+      calls++;
+      if (calls === 1) return Promise.resolve(options[0]);
+      if (calls === 2) return Promise.resolve(options.find(o => o === "Show runtime"));
+      return Promise.resolve(undefined);
+    });
+    const { pi, commands } = makePi();
+    subagentsExtension(pi);
+    await commands.get("agent-view")!.handler([], ctx(uiMock));
+    return panelView!.render(120).join("\n");
+  }
+
+  it("renders identical stats for the same record across list option, viewer header and runtime panel (full data)", async () => {
+    const record = consistencyRecord();
+    managerFixtures.push(record);
+
+    // REF-S05-A-ORACLE: the same record/activity input → byte-identical stats
+    // field in all three UIs. In the fixture path all three receive the same
+    // input — no live activity (the agentActivity map is empty for fixture
+    // records), session 45% present → the seam renders "—" for turns.
+    const statsLiteral = "— · 33.8k token (45%) · 12.3s";
+
+    const option = await listOptionText();
+    expect(option.endsWith(`· ${statsLiteral}`)).toBe(true);
+
+    const panel = await panelText(ui());
+    expect(panel).toContain(`stats: ${statsLiteral}`);
+
+    const viewerLine1 = await realViewerLine1(record, undefined);
+    expect(viewerLine1).toContain(`3 tools · ${statsLiteral}`);
+
+    // With the LIVE activity as input (the same activity the production
+    // list/panel read from the agentActivity map), the viewer consumes the
+    // seam's turns part verbatim — no viewer-side formatting.
+    const liveLine1 = await realViewerLine1(record, consistencyActivity(record.session));
+    expect(liveLine1).toContain("3 tools · ↻5≤30 · 33.8k token (45%) · 12.3s");
+
+    // Same model/thinking across the list option and the panel (FR-006).
+    expect(option).toContain("p/m · thinking: high");
+    expect(panel).toContain("model: p/m");
+    expect(panel).toContain("thinking: high");
+  });
+
+  it("renders the SAME seam fallbacks across all three UIs when turns/tokens/context% are missing (seam proof)", async () => {
+    // No activity, zero usage, no session → the seam renders "— · — · 12.3s".
+    const bare = consistencyRecord({
+      runtime: undefined,
+      lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
+      session: undefined,
+      toolUses: 0,
+    });
+    managerFixtures.push(bare);
+    const statsLiteral = "— · — · 12.3s";
+
+    const option = await listOptionText();
+    expect(option.endsWith(`· ${statsLiteral}`)).toBe(true);
+    expect(option).toContain("· inherit · thinking: inherit ·"); // model/thinking chain too
+
+    const panel = await panelText(ui());
+    expect(panel).toContain(`stats: ${statsLiteral}`);
+
+    const viewerLine1 = await realViewerLine1(bare, undefined);
+    expect(viewerLine1).toContain(`· ${statsLiteral}`);
+
+    // Seam proof (REF-S05-A-SEAM): the fallback markers appear in the UIs ONLY
+    // because the seam produced them — index.ts / conversation-viewer.ts build
+    // no "—"/"(—%)" string themselves (verified by grep: no such literals in
+    // src/index.ts or src/ui/conversation-viewer.ts outside comments).
+    expect(option).toContain("—");
+    expect(panel).toContain("—");
+    expect(viewerLine1).toContain("—");
+    expect(viewerLine1).not.toContain("undefined");
+    expect(viewerLine1).not.toContain("↻");
+  });
+
+  it("renders the same (—%) context% fallback across all three UIs when tokens exist but context% is missing", async () => {
+    // Tokens present, session context% null, no live activity → the seam
+    // renders "— · 3.0k token (—%) · 12.3s".
+    const record = consistencyRecord({
+      session: sessionOf(null) as any,
+      lifetimeUsage: { input: 2000, output: 1000, cacheWrite: 0 },
+    });
+    managerFixtures.push(record);
+    const statsLiteral = "— · 3.0k token (—%) · 12.3s";
+
+    const option = await listOptionText();
+    expect(option.endsWith(`· ${statsLiteral}`)).toBe(true);
+
+    const panel = await panelText(ui());
+    expect(panel).toContain(`stats: ${statsLiteral}`);
+
+    const viewerLine1 = await realViewerLine1(record, undefined);
+    expect(viewerLine1).toContain(statsLiteral);
+    expect(viewerLine1).not.toContain("3.0k token ·"); // percent never silently dropped
+    expect(viewerLine1).not.toContain("undefined");
   });
 });

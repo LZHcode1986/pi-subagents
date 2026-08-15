@@ -1850,12 +1850,14 @@ Terse command-style prompts produce shallow, generic work.
   /**
    * /agent-view list flow (S02-A-T01 + S04-A-T01): top-level agents only
    * (parentAgentId filtered out), one select option per agent carrying name/
-   * status/model/thinking/turns/tokens/duration (model + stats formatted via
-   * agent-runtime.ts, not inlined), empty-state notify, then the S04-A ops
-   * menu (showAgentOpsMenu) instead of the direct viewer, with back-navigation
-   * re-list (same pattern as showRunningAgents). Options carry a stable `[id]`
-   * identity prefix (selection resolves by id, S02-A-F001) and are
-   * field-truncated + width-capped for the fixed select layout.
+   * status/model/thinking/turns/tokens/duration (model + thinking + stats
+   * formatted via agent-runtime.ts — formatAgentRuntimeModel /
+   * formatAgentRuntimeThinking / formatAgentRuntimeStats, not inlined;
+   * thinking inline chain migrated in S05-A-T01), empty-state notify, then the
+   * S04-A ops menu (showAgentOpsMenu) instead of the direct viewer, with
+   * back-navigation re-list (same pattern as showRunningAgents). Options carry
+   * a stable `[id]` identity prefix (selection resolves by id, S02-A-F001) and
+   * are field-truncated + width-capped for the fixed select layout.
    */
   async function showAgentViewList(ctx: ExtensionCommandContext) {
     const agents = manager.listAgents().filter(a => !a.parentAgentId);
@@ -1867,7 +1869,7 @@ Terse command-style prompts produce shallow, generic work.
     const options = agents.map(a => {
       const dn = getDisplayName(a.type);
       const model = formatAgentRuntimeModel(a);
-      const thinking = a.runtime?.thinking ?? a.invocation?.thinking ?? "inherit";
+      const thinking = formatAgentRuntimeThinking(a);
       const stats = formatAgentRuntimeStats(a, agentActivity.get(a.id), plainRuntimeTheme);
       // Stable `[id]` prefix (S02-A-F001): two agents can render byte-identical
       // option text, so selection is resolved by the id parsed back out of the

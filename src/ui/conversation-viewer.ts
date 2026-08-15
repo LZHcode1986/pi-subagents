@@ -9,7 +9,6 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { type Component, Input, matchesKey, type TUI, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { extractText } from "../context.js";
 import type { AgentRecord } from "../types.js";
-import { getLifetimeTotal, getSessionContextPercent } from "../usage.js";
 import { buildAgentRuntimeTags, formatAgentRuntimeModel, formatAgentRuntimeStats, formatAgentRuntimeThinking } from "./agent-runtime.js";
 import type { Theme } from "./agent-widget.js";
 import { type AgentActivity, buildInvocationTags, describeActivity, fgPreservingNestedStyles, getDisplayName, getPromptModeLabel } from "./agent-widget.js";
@@ -152,35 +151,12 @@ export class ConversationViewer implements Component {
     const toolUses = activity?.toolUses ?? this.record.toolUses;
 
     // Line 1 stats (turns · tokens(context%) · duration) are rendered by the
-    // agent-runtime.ts seam `formatAgentRuntimeStats` (REF-S02-B-SEAM), which
-    // omits unavailable fields. The viewer restores the acceptance fallbacks
-    // (REF-S02-B-ACCEPTANCE) for exactly those omissions — a header field
-    // never renders blank:
-    // - turns: no live turn count (agent finished / malformed activity) → "—"
-    //   (the guard also keeps the seam from rendering "↻undefined");
-    // - tokens: zero lifetime usage → "—";
-    // - context%: tokens > 0 but session context% unavailable → "(—%)".
-    // The seam line contains no internal " · " in the fallback cases below
-    // (the only inner " · " lives inside the tokens part's percent
-    // annotation, which only exists when contextPercent is present), so
-    // splitting the seam output to patch in fallbacks is unambiguous.
-    const statsActivity = activity?.turnCount != null ? activity : undefined;
-    const tokens = getLifetimeTotal(statsActivity?.lifetimeUsage ?? this.record.lifetimeUsage);
-    const contextPercent = getSessionContextPercent(statsActivity?.session ?? this.record.session);
-    const statsParts = formatAgentRuntimeStats(this.record, statsActivity, th).split(" · ");
-    if (statsActivity === undefined) statsParts.unshift("—"); // seam omitted turns
-    if (tokens === 0) {
-      // Seam omitted the tokens part — insert the fallback before duration.
-      statsParts.splice(statsParts.length - 1, 0, "—");
-    } else if (contextPercent === null) {
-      // Seam rendered tokens without context% — append the "(—%)" annotation.
-      const tokensIdx = statsParts.length - 2;
-      const tokensPart = statsParts[tokensIdx];
-      if (tokensPart !== undefined) {
-        statsParts[tokensIdx] = `${tokensPart} (${th.fg("dim", "—%")})`;
-      }
-    }
-    const stats = statsParts.join(" · ");
+    // agent-runtime.ts seam `formatAgentRuntimeStats` (REF-S02-B-SEAM,
+    // REF-S05-A-SEAM). The seam is the SINGLE fallback provider: missing
+    // turns → "—", zero tokens → "—", missing context% → "(—%)". The viewer
+    // consumes the seam output verbatim — no UI-side fallback branches
+    // (no split/splice, no "—"/"(—%)" string building here).
+    const stats = formatAgentRuntimeStats(this.record, activity, th);
 
     const headerParts: string[] = [];
     if (toolUses > 0) headerParts.push(`${toolUses} tool${toolUses === 1 ? "" : "s"}`);

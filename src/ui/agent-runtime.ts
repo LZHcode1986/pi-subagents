@@ -58,13 +58,22 @@ export function formatAgentRuntimeThinking(record: AgentRecord): string {
  * usage.ts `getLifetimeTotal` / `getSessionContextPercent` and agent-widget.ts
  * `formatTurns` / `formatSessionTokens` / `formatDuration`.
  *
- * - turns come from the live `activity` (omitted when no activity exists);
+ * Missing-field fallbacks live HERE — the single fallback provider for all
+ * three UIs (REF-S05-A-SEAM); consumers must not re-implement them:
+ * - turns: no live activity, or an activity without a resolved turn count →
+ *   `—` (also prevents `↻undefined`);
+ * - tokens: zero lifetime total → `—`;
+ * - context%: tokens present but no session context% → `(—%)` annotation
+ *   appended to the tokens part (kept after any `⇊N` compaction annotation,
+ *   S02-B output compatible).
+ *
+ * With full data the output is unchanged from S01 (signature + existing
+ * output compatibility; S02-A/B depend on it):
+ * - turns come from the live `activity`;
  * - tokens come from `activity.lifetimeUsage`, falling back to the record's;
- *   the part is omitted when the lifetime total is zero;
  * - context% comes from `activity.session`, falling back to `record.session`
  *   (kept on the record after the agent ends and `activity` is gone), so ended
- *   agents still render their context% annotation; absent from both → none;
- *   the part (and compaction annotation) render via `formatSessionTokens`;
+ *   agents still render their context% annotation;
  * - duration comes from record timestamps and is always present.
  */
 export function formatAgentRuntimeStats(
@@ -73,13 +82,18 @@ export function formatAgentRuntimeStats(
   theme: Theme,
 ): string {
   const parts: string[] = [];
-  if (activity) {
+  if (activity?.turnCount != null) {
     parts.push(formatTurns(activity.turnCount, activity.maxTurns));
+  } else {
+    parts.push("—");
   }
   const tokens = getLifetimeTotal(activity?.lifetimeUsage ?? record.lifetimeUsage);
   if (tokens > 0) {
     const contextPercent = getSessionContextPercent(activity?.session ?? record.session);
-    parts.push(formatSessionTokens(tokens, contextPercent, theme, record.compactionCount));
+    const tokensPart = formatSessionTokens(tokens, contextPercent, theme, record.compactionCount);
+    parts.push(contextPercent === null ? `${tokensPart} (${theme.fg("dim", "—%")})` : tokensPart);
+  } else {
+    parts.push("—");
   }
   parts.push(formatDuration(record.startedAt, record.completedAt));
   return parts.join(" · ");
