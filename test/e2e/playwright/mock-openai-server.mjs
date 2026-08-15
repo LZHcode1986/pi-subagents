@@ -24,9 +24,12 @@
  *
  * GET /__state returns { requests, toolCalls, slowResponses, slowFgResponses }
  * for diagnostics. slowResponses / slowFgResponses count slow responses only
- * once they are actually SENT (not on request arrival), so e2e matrix g can use
- * slowFgResponses as the subagent-completion precondition (S06-A-F001
- * FLEET_LIFECYCLE_ORACLE_GAP) without background-slow noise.
+ * once the response has actually been SENT — the counter is incremented in the
+ * `res.end` callback (response finished being written to the socket), never on
+ * request arrival nor when the 30s delay merely ends — so e2e matrix g can use
+ * slowFgResponses as a strict subagent-completion precondition (S06-A-F001
+ * FLEET_LIFECYCLE_ORACLE_GAP; S06-A-F002 FLEET_LIFECYCLE_RUNNING_WINDOW_GAP)
+ * without background-slow noise.
  */
 import http from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -136,14 +139,19 @@ const server = http.createServer((req, res) => {
       `[mock] req=${state.requests} stream=${stream} fast=${wantsFast} slowSub=${isSlowSubagent} fg=${isSlowFgSubagent} awaitingToolResult=${awaitingToolResult} -> ${respondToolCall ? "TOOL_CALL" : slow ? "SLOW_PLAIN" : "PLAIN"} lastUser=${JSON.stringify(lastUser.slice(0, 60))} ts=${Date.now()}`,
     );
     if (slow && SLOW_MS > 0) await sleep(SLOW_MS);
-    if (slow) {
-      // Completion signal: count a slow response only once it is actually sent
-      // (not when its request arrives), so e2e matrix g can use
-      // `/__state` slowFgResponses as the subagent-completion precondition
-      // (S06-A-F001 FLEET_LIFECYCLE_ORACLE_GAP).
+    // Completion signal (S06-A-F002): count a slow response ONLY after the
+    // response has actually been sent. The res.end callback fires once the
+    // response stream is finished being written — strictly later than the
+    // 30s delay ending and strictly after writeHead/write — so the counter
+    // proves the final response left the server instead of merely that the
+    // mock's sleep finished (previously the counter incremented before
+    // writeHead/res.end, so matrix g's completion precondition could fire
+    // while the subagent was still awaiting its final turn).
+    const markSlowSent = () => {
+      if (!slow) return;
       state.slowResponses++;
       if (isSlowFgSubagent) state.slowFgResponses++;
-    }
+    };
 
     const plainText = "Mock OK.";
     const args = toolCallArgs(wantsSlow ? "slow" : wantsSlowFg ? "slow-fg" : "fast");
@@ -180,7 +188,7 @@ const server = http.createServer((req, res) => {
             choices: [{ index: 0, message: { role: "assistant", content: plainText }, finish_reason: "stop" }],
             usage: usage(),
           };
-      res.end(JSON.stringify(payload));
+      res.end(JSON.stringify(payload), markSlowSent);
       return;
     }
 
@@ -214,7 +222,7 @@ const server = http.createServer((req, res) => {
       res.write(chunk({}, "stop"));
     }
     res.write("data: [DONE]\n\n");
-    res.end();
+    res.end(markSlowSent);
   });
 });
 

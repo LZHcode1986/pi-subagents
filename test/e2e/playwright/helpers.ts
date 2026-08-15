@@ -224,20 +224,34 @@ export async function stopProcess(proc: ChildProcess | undefined, label: string)
       }
     }
   };
-  killTree("SIGTERM");
-  const deadline = Date.now() + 5000;
-  await new Promise<void>((resolveExited) => {
-    const timer = setInterval(() => {
-      if (exited() || Date.now() > deadline) {
-        clearInterval(timer);
-        if (!exited()) {
-          console.warn(`[e2e] ${label} did not exit within 5s of SIGTERM; sending SIGKILL`);
-          killTree("SIGKILL");
+  // Poll until the child's exit state is observed (or the timeout elapses).
+  const waitExit = (timeoutMs: number): Promise<boolean> =>
+    new Promise((resolveExited) => {
+      const deadline = Date.now() + timeoutMs;
+      const timer = setInterval(() => {
+        if (exited() || Date.now() >= deadline) {
+          clearInterval(timer);
+          resolveExited(exited());
         }
-        resolveExited();
-      }
-    }, 200);
-  });
+      }, 100);
+    });
+  killTree("SIGTERM");
+  if (await waitExit(5000)) {
+    console.log(`[e2e] ${label} exited (${proc.exitCode ?? proc.signalCode ?? "unknown"})`);
+    return;
+  }
+  console.warn(`[e2e] ${label} did not exit within 5s of SIGTERM; sending SIGKILL`);
+  killTree("SIGKILL");
+  // S06-A-F002 secondary fix: the SIGKILL branch must ALSO confirm the exit
+  // before returning (previously it resolved immediately after sending the
+  // signal, so the caller could proceed while the child/its ports were still
+  // alive). SIGKILL is uncatchable, so the process is guaranteed to die — we
+  // just wait for the exit state to be observed before resolving.
+  if (!(await waitExit(5000))) {
+    console.warn(
+      `[e2e] ${label} exit state still not observed 5s after SIGKILL (exitCode=${proc.exitCode ?? "null"}, signalCode=${proc.signalCode ?? "null"})`,
+    );
+  }
   console.log(`[e2e] ${label} exited (${proc.exitCode ?? proc.signalCode ?? "unknown"})`);
 }
 

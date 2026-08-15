@@ -10,8 +10,9 @@
  *   e. 无效 id → notify "Agent <id> not found"，不崩溃
  *   f. running 代理的 5 选项菜单 + Stop 操作闭环
  *   g. FleetList 回归（真实渲染：代理行 + hint + main 行 + 运行中 elapsed tick
- *      （秒数绑定慢子代理行）+ 运行窗口内 widget 持续存在（多次采样）+
- *      完成信号前置 + 完成后 widget 清除；聊天区正常渲染/可继续对话，无未捕获异常）
+ *      （秒数绑定慢子代理行）+ 运行窗口内 widget 持续存在（全 30s 窗口轮询至
+ *      完成信号）+ 完成信号前置 + 完成后 widget 清除；聊天区正常渲染/可继续对话，
+ *      无未捕获异常）
  *
  * 契约要点（REF-S06-A-SEAM / REF-S06-A-ACCEPTANCE / REF-S06-A-ORACLE）：
  *  - 扩展（pi-subagents）真实加载、真实执行；仅模型层被 mock；
@@ -308,8 +309,9 @@ test("矩阵 g: FleetList 真实渲染 — 代理行 + hint + main + 运行中 t
   // 基线在触发【之前】采集，保证基线必然早于 ~30s 后的完成时刻（无竞态；
   // 聊天区"完成消息"计数不可靠：pi-web 聊天区折叠/视口外消息不贡献到
   // document.body.innerText，完成消息可能在 DOM 但不在 innerText 中）。
-  // 只有完成信号到达后才断言 widget 清除（30s 运行窗口内的持续存在已由
-  // 下方多次采样保证）。
+  // 只有完成信号到达后才断言 widget 清除（30s 运行窗口内的持续存在已由下方
+  // 全窗口轮询保证——S06-A-F002 修复①：观测覆盖整个 30s 直到完成信号到达，
+  // 不再只采样窗口前 ~18s）。
   const readSlowFgResponses = async (): Promise<number> => {
     const res = await fetch(mockStateUrl);
     const st = (await res.json()) as { slowFgResponses?: number };
@@ -367,42 +369,49 @@ test("矩阵 g: FleetList 真实渲染 — 代理行 + hint + main + 运行中 t
   }
   expect(ticked, `慢子代理行 elapsed 应递增（${tickPair}）`).toBeTruthy();
 
-  // 运行窗口内 widget 持续存在：多次采样断言 Fleet trigger 与慢子代理行在子代理
-  // 仍 running 期间不消失（S06-A-F001 修复③的前半：若 Fleet 在子代理运行中提前
-  // 注销，此处采样即失败，杜绝"提前清除仍通过"的假绿）。
-  for (let sample = 1; sample <= 3; sample++) {
-    await page.waitForTimeout(4_000);
-    expect(
-      await fleetTrigger.count(),
-      `运行窗口第 ${sample} 次采样：FleetList trigger 应持续存在`,
-    ).toBeGreaterThan(0);
-    expect(
-      (await fleetPre.textContent()) ?? "",
-      `运行窗口第 ${sample} 次采样：慢子代理行应仍在`,
-    ).toContain(SLOW_ROW_MARKER);
-  }
-
-  // Fleet 展示期间输入区可用（交互表面不崩溃）
-  expect(await page.locator('textarea[placeholder*="Message"]').isEnabled()).toBeTruthy();
-
-  // 完成信号轮询：慢子代理最终模型响应发出后 slowFgResponses 超过触发前基线
-  //（该基线在触发前采集，必然早于 ~30s 后的完成时刻，无竞态）。
+  // S06-A-F002 修复①（FLEET_LIFECYCLE_RUNNING_WINDOW_GAP）：运行窗口全覆盖 +
+  // 完成信号前置合并为单一轮询。mock 慢响应 30s，而旧实现只在窗口前 ~18s 采样
+  // （2×3s tick + 3×4s 采样）——若 Fleet 在 15s 后、30s 完成信号前提前消失，
+  // 后续"完成后 widget 清除"断言仍会通过（假绿）。现在从 tick 检查后起每
+  // ~1.5s 采样一次，每个采样点都先断言 Fleet trigger 与慢子代理行【持续存在】，
+  // 再轮询 mock 完成信号（slowFgResponses，响应真正发送后计数，见
+  // mock-openai-server.mjs）——直到 30s 完成信号到达才允许 trigger 消失：
+  // 整段运行窗口（含 15s→30s 段）均被观测覆盖，提前注销必使存在性断言失败。
+  // 采样顺序保证无竞态：先断言存在再读完成计数；完成信号到达时 widget 仍在
+  // finished linger（~4s）内，故完成瞬间的采样不会因正常清除流程而误报。
   const slowFgDeadline = Date.now() + 90_000;
   let completed = false;
   let maxObserved = slowFgBase;
+  let windowSamples = 0;
   while (Date.now() < slowFgDeadline) {
+    windowSamples++;
+    expect(
+      await fleetTrigger.count(),
+      `运行窗口采样 ${windowSamples}（完成信号前）：FleetList trigger 应持续存在`,
+    ).toBeGreaterThan(0);
+    expect(
+      (await fleetPre.textContent()) ?? "",
+      `运行窗口采样 ${windowSamples}（完成信号前）：慢子代理行应仍在`,
+    ).toContain(SLOW_ROW_MARKER);
     const n = await readSlowFgResponses();
     maxObserved = Math.max(maxObserved, n);
     if (n > slowFgBase) {
       completed = true;
       break;
     }
-    await page.waitForTimeout(1_000);
+    await page.waitForTimeout(1_500);
   }
   expect(
     completed,
-    `慢子代理完成信号（mock slowFgResponses 应超过触发前基线 ${slowFgBase}）应到达（观察峰值 ${maxObserved}）`,
+    `慢子代理完成信号（mock slowFgResponses 应超过触发前基线 ${slowFgBase}）应到达（观察峰值 ${maxObserved}，窗口采样 ${windowSamples} 次）`,
   ).toBeTruthy();
+
+  // 输入区可用（交互表面不崩溃，F001 语义）：pi-web 在代理回合运行期间把标准
+  // 输入框替换为 "Steer now / queue follow-up..." 输入框（textarea 不在 DOM），
+  // 回合结束（含主代理收尾轮）后标准输入框才回归。该检查必须放在完成信号之后：
+  // 若像初版 F002 修复那样提前到 tick 检查后执行，会等待整个 ~30s 回合结束而
+  // 撞上 25s actionTimeout（复跑实证）。
+  expect(await page.locator('textarea[placeholder*="Message"]').isEnabled()).toBeTruthy();
 
   // 完成后 FleetList 才清除（finished linger ~4s 后 widget 移除，客户端 chip 消失）
   const clearDeadline = Date.now() + 60_000;
