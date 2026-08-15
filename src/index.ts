@@ -33,6 +33,7 @@ import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { type AgentConfig, type AgentInvocation, type AgentRecord, type JoinMode, type NotificationDetails, type SubagentType, type WidgetMode } from "./types.js";
+import { formatAgentRuntimeModel, formatAgentRuntimeStats, formatAgentRuntimeThinking } from "./ui/agent-runtime.js";
 import {
   type AgentActivity,
   type AgentDetails,
@@ -50,7 +51,6 @@ import {
   type Theme,
   type UICtx,
 } from "./ui/agent-widget.js";
-import { formatAgentRuntimeModel, formatAgentRuntimeStats } from "./ui/agent-runtime.js";
 import { FleetList, type FleetUICtx } from "./ui/fleet-list.js";
 import { showSchedulesMenu } from "./ui/schedule-menu.js";
 import { addUsage, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage } from "./usage.js";
@@ -1848,13 +1848,14 @@ Terse command-style prompts produce shallow, generic work.
   const plainRuntimeTheme: Theme = { fg: (_color, text) => text, bold: (text) => text };
 
   /**
-   * /agent-view list flow (S02-A-T01): top-level agents only (parentAgentId
-   * filtered out), one select option per agent carrying name/status/model/
-   * thinking/turns/tokens/duration (model + stats formatted via agent-runtime.ts,
-   * not inlined), empty-state notify, then the conversation viewer with
-   * back-navigation re-list (same pattern as showRunningAgents). Options carry
-   * a stable `[id]` identity prefix (selection resolves by id, S02-A-F001) and
-   * are field-truncated + width-capped for the fixed select layout.
+   * /agent-view list flow (S02-A-T01 + S04-A-T01): top-level agents only
+   * (parentAgentId filtered out), one select option per agent carrying name/
+   * status/model/thinking/turns/tokens/duration (model + stats formatted via
+   * agent-runtime.ts, not inlined), empty-state notify, then the S04-A ops
+   * menu (showAgentOpsMenu) instead of the direct viewer, with back-navigation
+   * re-list (same pattern as showRunningAgents). Options carry a stable `[id]`
+   * identity prefix (selection resolves by id, S02-A-F001) and are
+   * field-truncated + width-capped for the fixed select layout.
    */
   async function showAgentViewList(ctx: ExtensionCommandContext) {
     const agents = manager.listAgents().filter(a => !a.parentAgentId);
@@ -1888,9 +1889,94 @@ Terse command-style prompts produce shallow, generic work.
     const record = id ? agents.find(a => a.id === id) : undefined;
     if (!record) return;
 
-    await viewAgentConversation(ctx, record);
+    // S04-A-T01 (AWI-005): the ops menu now sits between the list and the
+    // viewer (user decision 2026-08-15, ADR-003). Menu Back returns here.
+    await showAgentOpsMenu(ctx, record);
     // Back-navigation: re-show the list
     await showAgentViewList(ctx);
+  }
+
+  /**
+   * Agent ops menu (S04-A-T01, AWI-005): View conversation / Steer / Stop /
+   * Show runtime / Back. All operations go through the manager — never direct
+   * session access (REF-S04-A-SEAM). View opens the conversation viewer;
+   * Steer prompts via ctx.ui.input then manager.steer; Stop calls
+   * manager.abort and reports the bool result; Show runtime renders the
+   * agent-runtime.ts-formatted panel; Back returns to the caller (re-list).
+   */
+  async function showAgentOpsMenu(ctx: ExtensionCommandContext, record: AgentRecord) {
+    // State constraint (REF-S04-A-ACCEPTANCE): Stop is offered only while
+    // manager.abort can actually succeed — abort() returns true ONLY for
+    // queued/running (agent-manager.ts: queued → stopped, running → stopped;
+    // stopped/aborted/steered/completed/error → false). Menu options converge
+    // with the manager semantics so settled agents are never offered Stop; the
+    // failure-feedback path below still guards races (agent settled between
+    // menu render and click).
+    const canStop = record.status === "queued" || record.status === "running";
+    const options = canStop
+      ? ["View conversation", "Steer", "Stop", "Show runtime", "Back"]
+      : ["View conversation", "Steer", "Show runtime", "Back"];
+
+    const choice = await ctx.ui.select(`Agent ${record.id}`, options);
+    if (!choice || choice === "Back") return;
+
+    if (choice === "View conversation") {
+      await viewAgentConversation(ctx, record);
+    } else if (choice === "Steer") {
+      const message = await ctx.ui.input("Steer message");
+      if (message && message.trim().length > 0) {
+        manager.steer(record.id, message);
+      }
+    } else if (choice === "Stop") {
+      if (manager.abort(record.id)) {
+        ctx.ui.notify(`Stopped "${record.description}".`, "info");
+      } else {
+        ctx.ui.notify(`Could not stop "${record.description}" (status: ${record.status}).`, "warning");
+      }
+    } else if (choice === "Show runtime") {
+      await showAgentRuntimePanel(ctx, record);
+    }
+  }
+
+  /**
+   * Show runtime panel (S04-A-T01): id/type/status/provider/model/thinking/
+   * turns/token/context/duration, capped at 92 columns (HP-001). Model,
+   * thinking and stats come from the agent-runtime.ts formatters (FR-006) —
+   * nothing is inlined here; provider is the raw resolved runtime field with
+   * the canonical "inherit" fallback text (never blank, FR-004).
+   */
+  async function showAgentRuntimePanel(ctx: ExtensionCommandContext, record: AgentRecord) {
+    await ctx.ui.custom<undefined>(
+      (_tui, _theme, _keybindings, done) => {
+        const activity = agentActivity.get(record.id);
+        const rows = [
+          "Agent runtime",
+          "────────────",
+          `id: ${record.id}`,
+          `type: ${getDisplayName(record.type)}`,
+          `status: ${record.status}`,
+          `provider: ${record.runtime?.provider ?? "inherit"}`,
+          `model: ${formatAgentRuntimeModel(record)}`,
+          `thinking: ${formatAgentRuntimeThinking(record)}`,
+          `stats: ${formatAgentRuntimeStats(record, activity, plainRuntimeTheme)}`,
+          "",
+          "Esc: back",
+        ];
+        const container = new Container();
+        for (const row of rows) container.addChild(new Text(row, 0, 0));
+        return {
+          render: (w: number) => container.render(Math.min(w, 92)),
+          invalidate: () => container.invalidate(),
+          handleInput: (data: string) => {
+            if (matchesKey(data, Key.escape)) done(undefined);
+          },
+        };
+      },
+      {
+        overlay: true,
+        overlayOptions: { anchor: "center", width: "90%", maxHeight: "60%" },
+      },
+    );
   }
 
   async function viewAgentConversation(ctx: ExtensionCommandContext, record: AgentRecord) {

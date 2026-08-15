@@ -1,15 +1,24 @@
 /**
- * PO: REF-S02-A-ACCEPTANCE, REF-S02-A-SEAM, REF-S02-A-ORACLE
+ * PO: REF-S02-A-ACCEPTANCE, REF-S02-A-SEAM, REF-S02-A-ORACLE,
+ *      REF-S04-A-ACCEPTANCE, REF-S04-A-SEAM, REF-S04-A-ORACLE
  *
- * /agent-view command (S02-A-T01) — registered entry + no-arg flow:
+ * /agent-view command (S02-A-T01 + S04-A-T01) — registered entry + no-arg flow:
  * - `pi.registerCommand("agent-view")` exists with a handler (seam: REF-S02-A-SEAM);
  * - the no-arg handler lists TOP-LEVEL agents only (parentAgentId filtered out),
  *   one select option per agent carrying name/status/model/thinking/turns/tokens/
  *   duration — model + stats formatted via agent-runtime.ts
  *   (formatAgentRuntimeModel / formatAgentRuntimeStats), NOT inlined;
  * - empty state → `ctx.ui.notify` ("No agents."), no select;
- * - selecting an option opens that agent's conversation viewer, and back
- *   navigation re-shows the list (same pattern as showRunningAgents).
+ * - selecting an option now opens the S04-A ops menu FIRST (showAgentOpsMenu,
+ *   user decision 2026-08-15 / ADR-003): View conversation / Steer / Stop /
+ *   Show runtime / Back; View opens that agent's conversation viewer and back
+ *   navigation re-shows the list (same pattern as showRunningAgents); Stop is
+ *   only offered for queued/running agents — the only statuses where
+ *   manager.abort returns true — and goes through manager.abort; Steer goes
+ *   through ctx.ui.input + manager.steer; Show
+ *   runtime renders the agent-runtime.ts-formatted panel (FR-006, not inlined);
+ * - `/agent-view <id>` direct-open keeps opening the viewer WITHOUT the menu
+ *   (S02-A-T02 accepted behavior unchanged).
  *
  * Two fixture styles:
  * - REAL spawned background agent (live `agentActivity` ⇒ the turns part is
@@ -17,6 +26,8 @@
  * - fake-manager records via a hybrid AgentManager (exact literal expectations,
  *   incl. nested-agent filtering and the model/thinking fallback chain).
  * Expected values are literals — never recomputed by the code under test.
+ * Steer/Stop assertions spy on the AgentManager prototype so the calls provably
+ * go through manager methods and never touch the session directly (S04-A-SEAM).
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -69,6 +80,7 @@ vi.mock("../src/agent-manager.js", async () => {
   };
 });
 
+import { AgentManager } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import type { AgentRecord } from "../src/types.js";
@@ -225,7 +237,7 @@ describe("agent-view command — no-arg flow (real extension)", () => {
     expect(uiMock.select).not.toHaveBeenCalled();
   });
 
-  it("lists a spawned background agent with the runtime-formatted option, opens the viewer on select, and re-lists on back", async () => {
+  it("lists a spawned background agent with the runtime-formatted option, opens the ops menu on select, and re-lists on back", async () => {
     const { pi, commands, tools } = makePi();
     subagentsExtension(pi);
     vi.mocked(runAgent).mockResolvedValue({
@@ -247,18 +259,24 @@ describe("agent-view command — no-arg flow (real extension)", () => {
     expect(id).toBeTruthy();
     await flush();
 
-    // First select → pick the (only) option → viewer; back-navigation select → cancel.
+    // First select → pick the (only) list option; second select → the ops
+    // menu's View conversation; back-navigation select → cancel.
     const select = uiMock.select as ReturnType<typeof vi.fn>;
     let selectCalls = 0;
     select.mockImplementation((_title: string, options: string[]) => {
       selectCalls++;
-      return Promise.resolve(selectCalls === 1 ? options[0] : undefined);
+      if (selectCalls === 1) return Promise.resolve(options[0]);
+      if (selectCalls === 2) return Promise.resolve(options.find(o => o === "View conversation"));
+      return Promise.resolve(undefined);
     });
 
     await commands.get("agent-view")!.handler([], ctx(uiMock));
 
-    // List → viewer → re-list (back-navigation), then cancelled on the second list.
-    expect(select).toHaveBeenCalledTimes(2);
+    // List → ops menu → (View) viewer → re-list (back-navigation), then cancelled on the second list.
+    expect(select).toHaveBeenCalledTimes(3);
+    // The completed spawned agent's menu offers no Stop (state constraint).
+    const menuOptions = select.mock.calls[1][1] as string[];
+    expect(menuOptions).toEqual(["View conversation", "Steer", "Show runtime", "Back"]);
     const options = select.mock.calls[0][1] as string[];
     expect(options).toHaveLength(1);
     const opt = options[0];
@@ -274,7 +292,7 @@ describe("agent-view command — no-arg flow (real extension)", () => {
     // duration suffix from formatAgentRuntimeStats
     expect(opt).toMatch(/· \d+\.\ds$/);
 
-    // Viewer opened exactly once, with the spawned record.
+    // Viewer opened exactly once, with the spawned record (menu View → viewer).
     expect(uiMock.custom).toHaveBeenCalledTimes(1);
     expect(viewerInstances).toHaveLength(1);
     expect((viewerInstances[0].record as any).id).toBe(id);
@@ -387,7 +405,7 @@ describe("agent-view command — list building (fixture records)", () => {
     expect(options[0]).toContain("· inherit · thinking: inherit ·");
   });
 
-  it("opens the viewer for the selected agent and re-lists on back", async () => {
+  it("opens the ops menu for the selected agent, View opens the viewer, and re-lists on back", async () => {
     managerFixtures.push(
       fixtureRecord({ id: "top-1", description: "Alpha agent" }),
       fixtureRecord({ id: "top-2", description: "Beta agent", runtime: { provider: "p", modelId: "m" } }),
@@ -399,12 +417,19 @@ describe("agent-view command — list building (fixture records)", () => {
     let selectCalls = 0;
     select.mockImplementation((_title: string, options: string[]) => {
       selectCalls++;
-      return Promise.resolve(selectCalls === 1 ? options[1] : undefined);
+      // 1st call: list → pick the SECOND agent; 2nd call: ops menu → View;
+      // 3rd call: re-list → cancel.
+      if (selectCalls === 1) return Promise.resolve(options[1]);
+      if (selectCalls === 2) return Promise.resolve(options.find(o => o === "View conversation"));
+      return Promise.resolve(undefined);
     });
 
     await commands.get("agent-view")!.handler([], ctx(uiMock));
 
-    expect(select).toHaveBeenCalledTimes(2); // list → viewer → re-list
+    expect(select).toHaveBeenCalledTimes(3); // list → ops menu → viewer → re-list
+    // The menu layer sits between the list and the viewer (S04-A-T01).
+    const menuOptions = select.mock.calls[1][1] as string[];
+    expect(menuOptions).toEqual(["View conversation", "Steer", "Show runtime", "Back"]);
     expect(uiMock.custom).toHaveBeenCalledTimes(1);
     expect(viewerInstances).toHaveLength(1);
     expect((viewerInstances[0].record as any).id).toBe("top-2");
@@ -459,7 +484,11 @@ describe("agent-view command — S02-A-F001 repair (identity + truncation)", () 
     let selectCalls = 0;
     select.mockImplementation((_title: string, options: string[]) => {
       selectCalls++;
-      return Promise.resolve(selectCalls === 1 ? options[1] : undefined);
+      // 1st call: list → pick the SECOND row; 2nd call: ops menu → View;
+      // 3rd call: re-list → cancel.
+      if (selectCalls === 1) return Promise.resolve(options[1]);
+      if (selectCalls === 2) return Promise.resolve(options.find(o => o === "View conversation"));
+      return Promise.resolve(undefined);
     });
 
     await commands.get("agent-view")!.handler([], ctx(uiMock));
@@ -471,6 +500,7 @@ describe("agent-view command — S02-A-F001 repair (identity + truncation)", () 
     // ...but the options themselves are unique (stable `[id]` identity prefix).
     expect(options[0]).not.toBe(options[1]);
 
+    // The second row resolves to dup-2 through the ops menu → viewer.
     expect(uiMock.custom).toHaveBeenCalledTimes(1);
     expect(viewerInstances).toHaveLength(1);
     // Selecting the SECOND row must open the SECOND agent — not the first
@@ -511,6 +541,203 @@ describe("agent-view command — S02-A-F001 repair (identity + truncation)", () 
     // Structure intact: single line, field separators preserved.
     expect(opt).toContain("·");
     expect(opt).not.toContain("\n");
+  });
+});
+
+describe("agent-view command — ops menu (S04-A-T01)", () => {
+  let tmpDir: string;
+  let agentDir: string;
+  let prevCwd: string;
+  let prevAgentDir: string | undefined;
+  let prevHome: string | undefined;
+
+  beforeEach(() => {
+    viewerInstances.length = 0;
+    managerFixtures.length = 0;
+    tmpDir = mkdtempSync(join(tmpdir(), "pi-av-menu-"));
+    agentDir = mkdtempSync(join(tmpdir(), "pi-av-menu-agentdir-"));
+    prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    prevHome = process.env.HOME;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.HOME = agentDir;
+    prevCwd = process.cwd();
+    mkdirSync(join(tmpDir, ".pi"), { recursive: true });
+    writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+    process.chdir(tmpDir);
+  });
+
+  afterEach(() => {
+    process.chdir(prevCwd);
+    if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevHome == null) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(agentDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  /** Run the no-arg /agent-view flow with a scripted select sequence. */
+  const runFlow = async (uiMock: ReturnType<typeof ui>, picks: Array<(options: string[]) => string | undefined>) => {
+    const select = uiMock.select as ReturnType<typeof vi.fn>;
+    let calls = 0;
+    select.mockImplementation((_title: string, options: string[]) => {
+      const pick = picks[Math.min(calls, picks.length - 1)];
+      calls++;
+      return Promise.resolve(pick ? pick(options) : undefined);
+    });
+    const { pi, commands } = makePi();
+    subagentsExtension(pi);
+    await commands.get("agent-view")!.handler([], ctx(uiMock));
+    return select;
+  };
+
+  it("offers Stop only for queued/running agents and omits it for stopped/aborted/steered/completed/error agents", async () => {
+    // running → Stop offered (manager.abort returns true for running).
+    managerFixtures.push(fixtureRecord({ id: "run-1", description: "Running agent", status: "running" }));
+    let uiMock = ui();
+    let select = await runFlow(uiMock, [o => o[0], () => undefined]);
+    expect(select.mock.calls[1][1]).toEqual(["View conversation", "Steer", "Stop", "Show runtime", "Back"]);
+    expect(uiMock.notify).not.toHaveBeenCalled();
+    expect(uiMock.custom).not.toHaveBeenCalled();
+
+    // queued → Stop offered (manager.abort removes it from the queue and returns true).
+    managerFixtures.length = 0;
+    managerFixtures.push(fixtureRecord({ id: "queued-1", description: "Queued agent", status: "queued" }));
+    uiMock = ui();
+    select = await runFlow(uiMock, [o => o[0], () => undefined]);
+    expect(select.mock.calls[1][1]).toEqual(["View conversation", "Steer", "Stop", "Show runtime", "Back"]);
+
+    // stopped → no Stop (abort() returns false for settled statuses; CV
+    // counterexample: reopening the menu after Stop must not offer Stop again).
+    managerFixtures.length = 0;
+    managerFixtures.push(fixtureRecord({ id: "stop-1", description: "Stopped agent", status: "stopped" }));
+    uiMock = ui();
+    select = await runFlow(uiMock, [o => o[0], () => undefined]);
+    expect(select.mock.calls[1][1]).toEqual(["View conversation", "Steer", "Show runtime", "Back"]);
+
+    // aborted → no Stop (same settled-status rule).
+    managerFixtures.length = 0;
+    managerFixtures.push(fixtureRecord({ id: "abort-1", description: "Aborted agent", status: "aborted" }));
+    uiMock = ui();
+    select = await runFlow(uiMock, [o => o[0], () => undefined]);
+    expect(select.mock.calls[1][1]).toEqual(["View conversation", "Steer", "Show runtime", "Back"]);
+
+    // steered → no Stop (same settled-status rule).
+    managerFixtures.length = 0;
+    managerFixtures.push(fixtureRecord({ id: "steer-1", description: "Steered agent", status: "steered" }));
+    uiMock = ui();
+    select = await runFlow(uiMock, [o => o[0], () => undefined]);
+    expect(select.mock.calls[1][1]).toEqual(["View conversation", "Steer", "Show runtime", "Back"]);
+
+    // completed → no Stop.
+    managerFixtures.length = 0;
+    managerFixtures.push(fixtureRecord({ id: "done-1", description: "Done agent", status: "completed" }));
+    uiMock = ui();
+    select = await runFlow(uiMock, [o => o[0], () => undefined]);
+    expect(select.mock.calls[1][1]).toEqual(["View conversation", "Steer", "Show runtime", "Back"]);
+
+    // error → no Stop.
+    managerFixtures.length = 0;
+    managerFixtures.push(fixtureRecord({ id: "err-1", description: "Failed agent", status: "error" }));
+    uiMock = ui();
+    select = await runFlow(uiMock, [o => o[0], () => undefined]);
+    expect(select.mock.calls[1][1]).toEqual(["View conversation", "Steer", "Show runtime", "Back"]);
+    expect(uiMock.notify).not.toHaveBeenCalled();
+  });
+
+  it("Steer prompts via ctx.ui.input and sends through manager.steer, never touching the session", async () => {
+    const session = { dispose: vi.fn(), steer: vi.fn() } as any;
+    managerFixtures.push(fixtureRecord({ id: "agent-1", description: "Alpha agent", status: "running", session }));
+    const steerSpy = vi.spyOn(AgentManager.prototype, "steer").mockReturnValue(true);
+    const uiMock = ui();
+    (uiMock.input as ReturnType<typeof vi.fn>).mockResolvedValue("hello");
+    const select = await runFlow(uiMock, [o => o[0], o => o.find(x => x === "Steer"), () => undefined]);
+
+    expect(uiMock.input).toHaveBeenCalledWith("Steer message");
+    expect(steerSpy).toHaveBeenCalledWith("agent-1", "hello");
+    expect(session.steer).not.toHaveBeenCalled();
+    // Back-navigation re-list after the menu action.
+    expect(select).toHaveBeenCalledTimes(3);
+    expect(uiMock.custom).not.toHaveBeenCalled();
+  });
+
+  it("does not steer on empty input", async () => {
+    managerFixtures.push(fixtureRecord({ id: "agent-1", description: "Alpha agent", status: "running" }));
+    const steerSpy = vi.spyOn(AgentManager.prototype, "steer").mockReturnValue(true);
+    const uiMock = ui();
+    (uiMock.input as ReturnType<typeof vi.fn>).mockResolvedValue("   ");
+    await runFlow(uiMock, [o => o[0], o => o.find(x => x === "Steer"), () => undefined]);
+
+    expect(uiMock.input).toHaveBeenCalledTimes(1);
+    expect(steerSpy).not.toHaveBeenCalled();
+  });
+
+  it("Stop calls manager.abort and notifies the success feedback", async () => {
+    managerFixtures.push(fixtureRecord({ id: "agent-1", description: "Alpha agent", status: "running" }));
+    const abortSpy = vi.spyOn(AgentManager.prototype, "abort").mockReturnValue(true);
+    const uiMock = ui();
+    await runFlow(uiMock, [o => o[0], o => o.find(x => x === "Stop"), () => undefined]);
+
+    expect(abortSpy).toHaveBeenCalledWith("agent-1");
+    expect(uiMock.notify).toHaveBeenCalledWith('Stopped "Alpha agent".', "info");
+  });
+
+  it("Stop notifies a failure feedback when manager.abort returns false (never crashes)", async () => {
+    managerFixtures.push(fixtureRecord({ id: "agent-1", description: "Alpha agent", status: "running" }));
+    const abortSpy = vi.spyOn(AgentManager.prototype, "abort").mockReturnValue(false);
+    const uiMock = ui();
+    await runFlow(uiMock, [o => o[0], o => o.find(x => x === "Stop"), () => undefined]);
+
+    expect(abortSpy).toHaveBeenCalledWith("agent-1");
+    expect(uiMock.notify).toHaveBeenCalledWith('Could not stop "Alpha agent" (status: running).', "warning");
+  });
+
+  it("Show runtime renders the agent-runtime.ts-formatted panel within 92 columns", async () => {
+    managerFixtures.push(
+      fixtureRecord({
+        id: "agent-1",
+        description: "Alpha agent",
+        status: "running",
+        runtime: { provider: "opencode-go", modelId: "deepseek-v4-pro", thinking: "high" },
+      }),
+    );
+    const uiMock = ui();
+    let panelView: { render: (w: number) => string[] } | undefined;
+    (uiMock.custom as ReturnType<typeof vi.fn>).mockImplementation((cb: any) => {
+      panelView = cb(undefined, undefined, undefined, () => undefined);
+      return Promise.resolve(undefined);
+    });
+    await runFlow(uiMock, [o => o[0], o => o.find(x => x === "Show runtime"), () => undefined]);
+
+    // The panel is a custom view (not the conversation viewer).
+    expect(uiMock.custom).toHaveBeenCalledTimes(1);
+    expect(viewerInstances).toHaveLength(0);
+    const lines = panelView!.render(120);
+    const text = lines.join("\n");
+    // id / type / status / provider / model / thinking / stats(turns·token·context·duration)
+    expect(text).toContain("id: agent-1");
+    expect(text).toContain("type: Agent");
+    expect(text).toContain("status: running");
+    expect(text).toContain("provider: opencode-go");
+    expect(text).toContain("model: opencode-go/deepseek-v4-pro");
+    expect(text).toContain("thinking: high");
+    expect(text).toContain("stats: 3.0k token · 5.0s");
+    // HP-001: the panel stays usable within 92 columns.
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(92);
+  });
+
+  it("Back returns to the caller, which re-lists the agents", async () => {
+    managerFixtures.push(fixtureRecord({ id: "agent-1", description: "Alpha agent", status: "running" }));
+    const uiMock = ui();
+    const select = await runFlow(uiMock, [o => o[0], o => o.find(x => x === "Back"), () => undefined]);
+
+    expect(select).toHaveBeenCalledTimes(3); // list → menu → re-list
+    const relisted = select.mock.calls[2][1] as string[];
+    // The third select is the re-listed LIST (stable [id] options), not a menu.
+    expect(relisted.some(o => o.startsWith("[agent-1]"))).toBe(true);
+    expect(uiMock.custom).not.toHaveBeenCalled();
+    expect(uiMock.notify).not.toHaveBeenCalled();
   });
 });
 
