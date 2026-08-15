@@ -50,6 +50,7 @@ import {
   type Theme,
   type UICtx,
 } from "./ui/agent-widget.js";
+import { formatAgentRuntimeModel, formatAgentRuntimeStats } from "./ui/agent-runtime.js";
 import { FleetList, type FleetUICtx } from "./ui/fleet-list.js";
 import { showSchedulesMenu } from "./ui/schedule-menu.js";
 import { addUsage, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage } from "./usage.js";
@@ -77,6 +78,29 @@ export function renderRunningAgentStatus(
 function formatLifetimeTokens(o: { lifetimeUsage: LifetimeUsage }): string {
   const t = getLifetimeTotal(o.lifetimeUsage);
   return t > 0 ? formatTokens(t) : "";
+}
+
+// ---- /agent-view select-option bounds (S02-A-F001) ----
+// Options are plain strings rendered in a fixed select layout: long
+// description/model fields are truncated per-field, and the whole line is
+// capped so the layout never breaks (HP-001).
+const AGENT_OPTION_MAX_FIELD = 40;
+const AGENT_OPTION_MAX_WIDTH = 120;
+
+/** Truncate one option field to `max` characters, appending "…" when cut. */
+function truncateOptionField(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let cut = text.slice(0, max - 1);
+  // Never split a surrogate pair: drop a dangling high surrogate before "…".
+  const last = cut.charCodeAt(cut.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+  return cut + "…";
+}
+
+/** Cap the whole option line at AGENT_OPTION_MAX_WIDTH characters. */
+function capOptionWidth(text: string): string {
+  if (text.length <= AGENT_OPTION_MAX_WIDTH) return text;
+  return truncateOptionField(text, AGENT_OPTION_MAX_WIDTH);
 }
 
 /**
@@ -282,15 +306,20 @@ export default function (pi: ExtensionAPI) {
   // the initial load, which happens hundreds of lines before settings are applied.
   let strictAgentFiles = loadSettings(process.cwd()).strictAgentFiles === true;
 
+  // Extension factories do not receive a context. Start with the host cwd for
+  // terminal pi, then replace it with the authoritative session cwd as soon as
+  // session_start fires (pi-web intentionally runs its backend elsewhere).
+  let projectCwd = process.cwd();
+
   /** Reload agents from project/global custom agent dirs and merge with defaults (called on init and each Agent invocation). */
-  const reloadCustomAgents = (strict = false) => {
-    const userAgents = loadCustomAgents(process.cwd(), strict);
+  const reloadCustomAgents = (cwd = projectCwd, strict = false) => {
+    const userAgents = loadCustomAgents(cwd, strict);
     registerAgents(userAgents);
   };
 
   // Initial load — the only strict one. A bad edit mid-session must not kill the
   // session on the next unrelated spawn, so every later reload keeps warning.
-  reloadCustomAgents(strictAgentFiles);
+  reloadCustomAgents(projectCwd, strictAgentFiles);
 
   // ---- Agent activity tracking + widget ----
   const agentActivity = new Map<string, AgentActivity>();
@@ -494,7 +523,7 @@ export default function (pi: ExtensionAPI) {
     // back silently; a bad agent type should not be quieter. Throws become error
     // envelopes at the RPC boundary. Reload first so an agent file added mid
     // session is spawnable here too, not only through the Agent tool.
-    reloadCustomAgents();
+    reloadCustomAgents(ctxRef.cwd);
     const dispatch = resolveSpawnType(type);
     if (!dispatch.ok) throw new Error(dispatch.message);
     return manager.spawn(piRef, ctxRef, dispatch.type, prompt, safeOptions);
@@ -550,6 +579,12 @@ export default function (pi: ExtensionAPI) {
   // bound session_start, so a filtered-out activation never advertises (#142).
   pi.on("session_start", async (_event, ctx) => {
     currentCtx = ctx;
+    if (projectCwd !== ctx.cwd) {
+      projectCwd = ctx.cwd;
+      applySettingsForProject(projectCwd);
+    }
+    reloadCustomAgents(projectCwd);
+    refreshAgentToolForProject();
     manager.clearCompleted(true);
     // Guard mirrors the `!scheduler.isActive()` pattern below: session_start
     // fires once per activation, but a double-bind must not leak listeners.
@@ -751,26 +786,35 @@ export default function (pi: ExtensionAPI) {
 
   // Apply persisted settings on startup and emit `subagents:settings_loaded`.
   // Global + project merged; missing → defaults; corrupt file emits a warning
-  // to stderr and falls back to defaults.
-  applyAndEmitLoaded(
-    {
-      setMaxConcurrent: (n) => manager.setMaxConcurrent(n),
-      setDefaultMaxTurns,
-      setGraceTurns,
-      setDefaultJoinMode,
-      setSchedulingEnabled,
-      setScopeModels: setScopeModelsEnabled,
-      setStrictAgentFiles: (b) => { strictAgentFiles = b; },
-      setDisableDefaultAgents: setDisableDefaultAgents,
-      setToolDescriptionMode: setToolDescriptionMode,
-      setFleetView: setFleetViewEnabled,
-      setWidgetMode: setWidgetMode,
-      setOutputTranscript: setOutputTranscriptDefault,
-      setMaxSubagentDepth: setMaxSubagentDepth,
-      setFallbackSubagent: setFallbackSubagent,
-    },
-    (event, payload) => pi.events.emit(event, payload),
-  );
+  // to stderr and falls back to defaults. Re-applied with the authoritative
+  // session cwd when session_start reveals a project different from the host
+  // process cwd (pi-web runs its backend elsewhere).
+  const settingsAppliers = {
+    setMaxConcurrent: (n: number) => manager.setMaxConcurrent(n),
+    setDefaultMaxTurns,
+    setGraceTurns,
+    setDefaultJoinMode,
+    setSchedulingEnabled,
+    setScopeModels: setScopeModelsEnabled,
+    setStrictAgentFiles: (b: boolean) => { strictAgentFiles = b; },
+    setDisableDefaultAgents: setDisableDefaultAgents,
+    setToolDescriptionMode: setToolDescriptionMode,
+    setFleetView: setFleetViewEnabled,
+    setWidgetMode: setWidgetMode,
+    setOutputTranscript: setOutputTranscriptDefault,
+    setMaxSubagentDepth: setMaxSubagentDepth,
+    setFallbackSubagent: setFallbackSubagent,
+  };
+
+  function applySettingsForProject(cwd: string): void {
+    applyAndEmitLoaded(
+      settingsAppliers,
+      (event, payload) => pi.events.emit(event, payload),
+      cwd,
+    );
+  }
+
+  applySettingsForProject(projectCwd);
 
   // ---- Agent tool ----
 
@@ -792,14 +836,14 @@ export default function (pi: ExtensionAPI) {
   const scheduleParam: Partial<typeof scheduleParamShape> =
     isSchedulingEnabled() ? scheduleParamShape : {};
 
-  const scheduleGuideline = isSchedulingEnabled()
+  const buildScheduleGuideline = () => isSchedulingEnabled()
     ? `\n- Use \`schedule\` only when the user explicitly asked for scheduled / recurring / delayed execution (e.g. "every Monday", "in an hour"). Don't auto-schedule from vague intent like "monitor X" — run once now or ask.`
     : "";
 
   // Compact Agent tool description (#91, `toolDescriptionMode: "compact"`) —
   // the same load-bearing facts as the full version at ~75% fewer tokens, for
   // small/local models. Per-option details live in the param descriptions.
-  const compactAgentToolDescription = `Launch an autonomous agent for complex, multi-step tasks. Agent types:
+  const buildCompactAgentToolDescription = () => `Launch an autonomous agent for complex, multi-step tasks. Agent types:
 ${buildCompactTypeListText()}
 
 Custom agents: .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.md (global).
@@ -811,7 +855,7 @@ Notes:
 - resume continues a previous agent by ID; steer_subagent messages a running one.
 - isolation: "worktree" runs the agent in an isolated git worktree; changes land on a branch.`;
 
-  const fullAgentToolDescription = `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
+  const buildFullAgentToolDescription = () => `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
 
 Available agent types and the tools they have access to:
 ${buildTypeListText()}
@@ -839,7 +883,7 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 - Use model to specify a different model (as "provider/modelId", or fuzzy e.g. "haiku", "sonnet").
 - Use thinking to control extended thinking level.
 - Use inherit_context if the agent needs the parent conversation history.
-- Use isolation: "worktree" to run the agent in an isolated git worktree (safe parallel file modifications). The worktree is automatically cleaned up if the agent makes no changes; otherwise the path and branch are returned in the result.${scheduleGuideline}
+- Use isolation: "worktree" to run the agent in an isolated git worktree (safe parallel file modifications). The worktree is automatically cleaned up if the agent makes no changes; otherwise the path and branch are returned in the result.${buildScheduleGuideline()}
 
 ## Writing the prompt
 
@@ -863,7 +907,7 @@ Terse command-style prompts produce shallow, generic work.
       typeList: buildTypeListText,
       compactTypeList: buildCompactTypeListText,
       agentDir: getAgentDir,
-      scheduleGuideline: () => scheduleGuideline,
+      scheduleGuideline: buildScheduleGuideline,
     };
     // Replacement callback (not a string) — agent descriptions may contain `$&` etc.
     return template.replace(/\{\{(\w+)\}\}/g, (raw, name: string) => {
@@ -875,7 +919,7 @@ Terse command-style prompts produce shallow, generic work.
 
   const loadCustomToolDescription = (): string | undefined => {
     for (const path of [
-      join(process.cwd(), ".pi", "agent-tool-description.md"),
+      join(projectCwd, ".pi", "agent-tool-description.md"),
       join(getAgentDir(), "agent-tool-description.md"),
     ]) {
       try {
@@ -890,21 +934,21 @@ Terse command-style prompts produce shallow, generic work.
     return undefined;
   };
 
-  const agentToolDescription = (() => {
+  const buildAgentToolDescription = (): string => {
     const mode = getToolDescriptionMode();
-    if (mode === "compact") return compactAgentToolDescription;
+    if (mode === "compact") return buildCompactAgentToolDescription();
     if (mode === "custom") {
       const custom = loadCustomToolDescription();
       if (custom) return custom;
       console.warn('[pi-subagents] toolDescriptionMode is "custom" but no agent-tool-description.md found — using "full"');
     }
-    return fullAgentToolDescription;
-  })();
+    return buildFullAgentToolDescription();
+  };
 
-  pi.registerTool(defineTool({
+  const agentTool = defineTool({
     name: SUBAGENT_TOOL_NAMES.AGENT,
     label: "Agent",
-    description: agentToolDescription,
+    description: buildAgentToolDescription(),
     promptSnippet: "Launch autonomous sub-agents for complex multi-step tasks",
     promptGuidelines: [
       "Use Agent with specialized agents when the task matches an agent type's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
@@ -1070,8 +1114,11 @@ Terse command-style prompts produce shallow, generic work.
       // Ensure we have UI context for widget rendering
       widget.setUICtx(ctx.ui as UICtx);
 
-      // Reload custom agents so new project/global .md files are picked up without restart
-      reloadCustomAgents();
+      // Reload custom agents so new project/global .md files are picked up
+      // without restart. The session cwd is authoritative even when the host
+      // process runs elsewhere.
+      projectCwd = ctx.cwd;
+      reloadCustomAgents(projectCwd);
 
       const rawType = params.subagent_type as SubagentType;
       // Single decision point for dispatch (#183): unknown, disabled and
@@ -1439,7 +1486,28 @@ Terse command-style prompts produce shallow, generic work.
         details,
       );
     },
-  }));
+  });
+
+  /**
+   * Re-register the Agent tool with the current project's agent list, settings,
+   * and custom description template. Called at factory time and again on
+   * session_start when the session cwd differs from the host process cwd
+   * (pi-web runs its backend elsewhere) — the LLM-visible schema must reflect
+   * the project the session actually points at.
+   */
+  function refreshAgentToolForProject(): void {
+    agentTool.description = buildAgentToolDescription();
+    agentTool.parameters.properties.subagent_type.description =
+      `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`;
+    if (isSchedulingEnabled()) {
+      agentTool.parameters.properties.schedule = scheduleParamShape.schedule;
+    } else {
+      delete agentTool.parameters.properties.schedule;
+    }
+    pi.registerTool(agentTool);
+  }
+
+  refreshAgentToolForProject();
 
   // ---- get_subagent_result tool ----
 
@@ -1581,8 +1649,8 @@ Terse command-style prompts produce shallow, generic work.
 
   // ---- /agents interactive menu ----
 
-  const projectAgentsDir = () => join(process.cwd(), ".pi", "agents");
-  const workspaceAgentsDir = () => join(process.cwd(), ".agents", "agents");
+  const projectAgentsDir = () => join(projectCwd, ".pi", "agents");
+  const workspaceAgentsDir = () => join(projectCwd, ".agents", "agents");
   const personalAgentsDir = () => join(getAgentDir(), "agents");
 
   /** Find the file path of a custom agent by name, in discovery-precedence order (project, workspace, then global). */
@@ -1615,7 +1683,8 @@ Terse command-style prompts produce shallow, generic work.
   }
 
   async function showAgentsMenu(ctx: ExtensionCommandContext) {
-    reloadCustomAgents();
+    projectCwd = ctx.cwd;
+    reloadCustomAgents(projectCwd);
     const allNames = getAllTypes();
 
     // Build select options
@@ -1766,6 +1835,62 @@ Terse command-style prompts produce shallow, generic work.
     await viewAgentConversation(ctx, record);
     // Back-navigation: re-show the list
     await showRunningAgents(ctx);
+  }
+
+  // ---- /agent-view command (S02-A) ----
+
+  /**
+   * Neutral theme for select-option text: options are plain strings (the select
+   * UI applies its own colors), so reusing the agent-runtime.ts formatting layer
+   * here must not embed ANSI codes. This adapter is not formatting logic — the
+   * actual formatting stays in formatAgentRuntimeModel / formatAgentRuntimeStats.
+   */
+  const plainRuntimeTheme: Theme = { fg: (_color, text) => text, bold: (text) => text };
+
+  /**
+   * /agent-view list flow (S02-A-T01): top-level agents only (parentAgentId
+   * filtered out), one select option per agent carrying name/status/model/
+   * thinking/turns/tokens/duration (model + stats formatted via agent-runtime.ts,
+   * not inlined), empty-state notify, then the conversation viewer with
+   * back-navigation re-list (same pattern as showRunningAgents). Options carry
+   * a stable `[id]` identity prefix (selection resolves by id, S02-A-F001) and
+   * are field-truncated + width-capped for the fixed select layout.
+   */
+  async function showAgentViewList(ctx: ExtensionCommandContext) {
+    const agents = manager.listAgents().filter(a => !a.parentAgentId);
+    if (agents.length === 0) {
+      ctx.ui.notify("No agents.", "info");
+      return;
+    }
+
+    const options = agents.map(a => {
+      const dn = getDisplayName(a.type);
+      const model = formatAgentRuntimeModel(a);
+      const thinking = a.runtime?.thinking ?? a.invocation?.thinking ?? "inherit";
+      const stats = formatAgentRuntimeStats(a, agentActivity.get(a.id), plainRuntimeTheme);
+      // Stable `[id]` prefix (S02-A-F001): two agents can render byte-identical
+      // option text, so selection is resolved by the id parsed back out of the
+      // prefix — never by index/text matching. Long description/model fields are
+      // truncated; the whole line is width-capped.
+      return capOptionWidth(
+        `[${a.id}] ${dn} (${truncateOptionField(a.description, AGENT_OPTION_MAX_FIELD)}) · ${a.status} · ` +
+        `${truncateOptionField(model, AGENT_OPTION_MAX_FIELD)} · thinking: ${thinking} · ${stats}`,
+      );
+    });
+
+    const choice = await ctx.ui.select("Agents", options);
+    if (!choice) return;
+
+    // Resolve by the `[id]` prefix — options are unique even when the visible
+    // text is identical (S02-A-F001). indexOf/text matching would map the
+    // second identical row back to the FIRST agent.
+    const id = /^\[([^\]]+)\]/.exec(choice)?.[1];
+    const record = id ? agents.find(a => a.id === id) : undefined;
+    if (!record) return;
+
+    await viewAgentConversation(ctx, record);
+    // Back-navigation: re-show the list
+    await showAgentViewList(ctx);
   }
 
   async function viewAgentConversation(ctx: ExtensionCommandContext, record: AgentRecord) {
@@ -2459,6 +2584,7 @@ ${systemPrompt}
       snapshotSettings(),
       successMsg,
       (event, payload) => pi.events.emit(event, payload),
+      ctx.cwd,
     );
     ctx.ui.notify(message, level);
   }
@@ -2466,5 +2592,26 @@ ${systemPrompt}
   pi.registerCommand("agents", {
     description: "Manage agents",
     handler: async (_args, ctx) => { await showAgentsMenu(ctx); },
+  });
+
+  pi.registerCommand("agent-view", {
+    description: "View a subagent's conversation",
+    // S02-A-T02: parameter dispatch — no arg → top-level list (T01 flow);
+    // `<id>` → direct-open that top-level agent's conversation; unknown or
+    // nested (parentAgentId) ids → warning notify, never a crash.
+    handler: async (args, ctx) => {
+      const raw = Array.isArray(args) ? args[0] : args;
+      const id = raw?.trim();
+      if (!id) {
+        await showAgentViewList(ctx);
+        return;
+      }
+      const record = manager.listAgents().find(a => a.id === id && !a.parentAgentId);
+      if (!record) {
+        ctx.ui.notify(`Agent ${id} not found`, "warning");
+        return;
+      }
+      await viewAgentConversation(ctx, record);
+    },
   });
 }
